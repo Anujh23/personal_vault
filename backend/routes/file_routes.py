@@ -12,7 +12,7 @@ router = APIRouter(prefix="/files", tags=["files"])
 
 VALID_TABLES = [
     "personal_info", "family_members", "shareholdings", "properties",
-    "assets", "banking_details", "stocks", "policies", "business_info",
+    "assets", "banking_details", "stocks", "policies",
     "loans", "income_sheet", "reminders", "cards",
 ]
 

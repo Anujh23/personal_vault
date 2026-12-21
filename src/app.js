@@ -1,12 +1,455 @@
 // Personal Dashboard - COMPLETE SOLUTION: Premium UI + Working Family Tree + Self Management
 window.dashboardAuth = window.dashboardAuth || { isLoggedIn: false, currentUser: null, token: null };
+// ─── View helpers ───────────────────────────────────────────────────────
+// Formatting is part of the product: en-IN grouping, "13 Nov 2026" dates,
+// masked numbers, signed ₹ with a true minus. Every list, sheet and tile uses these.
+const DEBUG = (() => { try { return localStorage.getItem('debug') === '1'; } catch (e) { return false; } })();
+const log = (...a) => { if (DEBUG) console.log(...a); };
+
+const esc = (v) => String(v ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const MINUS = '−';
+const isBlank = (v) => v === null || v === undefined || v === '';
+const toNum = (v) => (isBlank(v) || isNaN(Number(v))) ? null : Number(v);
+const capital = (s) => isBlank(s) ? '' : String(s).charAt(0).toUpperCase() + String(s).slice(1);
+const icon = (name, cls = '') => `<i data-lucide="${name}"${cls ? ` class="${cls}"` : ''}></i>`;
+const initials = (name) => String(name || '?').trim().split(/\s+/).slice(0, 2).map(w => w[0] || '').join('').toUpperCase();
+const sum = (rows, fn) => (rows || []).reduce((a, r) => a + (toNum(fn(r)) || 0), 0);
+const safeJSON = (s) => { try { return JSON.parse(s); } catch (e) { return null; } };
+
+/** ₹ as HTML: digits lead, ₹ and paise recede. data-value carries the raw number for tests and agents. */
+function money(v, { dec = 0, signed = false, compact = false } = {}) {
+    const n = toNum(v);
+    if (n === null) return '<span class="muted">—</span>';
+    const abs = Math.abs(n);
+    const sign = n < 0 ? MINUS : (signed && n > 0 ? '+' : '');
+    const cls = signed ? (n > 0 ? ' money--pos' : n < 0 ? ' money--neg' : '') : '';
+    let body;
+    if (compact && abs >= 1e5) {
+        const [div, unit] = abs >= 1e7 ? [1e7, ' Cr'] : [1e5, ' L'];
+        const fd = abs / div >= 100 ? 0 : 2;
+        body = (abs / div).toLocaleString('en-IN', { minimumFractionDigits: fd, maximumFractionDigits: fd }) + `<span class="money__dec">${unit}</span>`;
+    } else {
+        const [i, d] = abs.toLocaleString('en-IN', { minimumFractionDigits: dec, maximumFractionDigits: dec }).split('.');
+        body = i + (d ? `<span class="money__dec">.${d}</span>` : '');
+    }
+    return `<span class="money${cls}" data-value="${n}"><span class="money__sym">${sign}₹</span>${body}</span>`;
+}
+const moneyText = (v, opts) => { const d = document.createElement('div'); d.innerHTML = money(v, opts); return d.textContent; };
+
+function pct(v, { signed = false, dec = 2 } = {}) {
+    const n = toNum(v);
+    if (n === null) return '<span class="muted">—</span>';
+    const s = (n < 0 ? MINUS : signed && n > 0 ? '+' : '') + Math.abs(n).toLocaleString('en-IN', { minimumFractionDigits: dec, maximumFractionDigits: dec }) + '%';
+    return signed ? `<span class="${n > 0 ? 'pos' : n < 0 ? 'neg' : ''}">${s}</span>` : s;
+}
+
+const parseDate = (v) => {
+    if (isBlank(v)) return null;
+    const d = v instanceof Date ? v : new Date(/^\d{4}-\d{2}-\d{2}$/.test(String(v)) ? `${v}T00:00:00` : v);
+    return isNaN(d) ? null : d;
+};
+function fmtDate(v, { time = false, year = 'auto' } = {}) {
+    const d = parseDate(v);
+    if (!d) return '';
+    const opts = { day: 'numeric', month: 'short' };
+    if (year === 'always' || (year === 'auto' && d.getFullYear() !== new Date().getFullYear())) opts.year = 'numeric';
+    let s = d.toLocaleDateString('en-IN', opts);
+    if (time) s += ', ' + d.toLocaleTimeString('en-IN', { hour: 'numeric', minute: '2-digit' }).toLowerCase();
+    return s;
+}
+function daysFromToday(v) {
+    const d = parseDate(v);
+    if (!d) return null;
+    const a = new Date(); a.setHours(0, 0, 0, 0);
+    const b = new Date(d); b.setHours(0, 0, 0, 0);
+    return Math.round((b - a) / 864e5);
+}
+function relDay(v) {
+    const n = daysFromToday(v);
+    if (n === null) return '';
+    if (n === 0) return 'Today';
+    if (n === 1) return 'Tomorrow';
+    if (n === -1) return 'Yesterday';
+    if (n < 0) return `${-n}d late`;
+    if (n < 7) return parseDate(v).toLocaleDateString('en-IN', { weekday: 'short' });
+    return fmtDate(v);
+}
+function timeAgo(v) {
+    const d = parseDate(v);
+    if (!d) return '';
+    const s = (Date.now() - d) / 1000;
+    if (s < 60) return 'just now';
+    if (s < 3600) return `${Math.floor(s / 60)}m ago`;
+    if (s < 86400) return `${Math.floor(s / 3600)}h ago`;
+    if (s < 86400 * 7) return `${Math.floor(s / 86400)}d ago`;
+    return fmtDate(v);
+}
+const monthsBetween = (a, b) => (b.getFullYear() - a.getFullYear()) * 12 + (b.getMonth() - a.getMonth());
+function nextDayOfMonth(day) {
+    const t = new Date(); t.setHours(0, 0, 0, 0);
+    const d = new Date(t.getFullYear(), t.getMonth(), Math.min(Number(day), 28));
+    if (d < t) d.setMonth(d.getMonth() + 1);
+    return d;
+}
+const last4 = (v) => String(v ?? '').replace(/[^0-9A-Za-z]/g, '').slice(-4);
+const masked = (v) => isBlank(v) ? '' : `<span aria-hidden="true">••••</span><span class="sr-only">ending</span> ${esc(last4(v))}`;
+function ageOf(dob) {
+    const d = parseDate(dob);
+    if (!d) return null;
+    const t = new Date();
+    let a = t.getFullYear() - d.getFullYear();
+    if (t < new Date(t.getFullYear(), d.getMonth(), d.getDate())) a--;
+    return a;
+}
+const kpi = (label, value, delta = '', go = '', ico = '') =>
+    `<${go ? `button type="button" data-go="${go}"` : 'div'} class="kpi"><div class="kpi-head">${ico}<span class="kpi-label">${label}</span></div><div class="kpi-value">${value}</div>${delta ? `<div class="kpi-delta">${delta}</div>` : ''}</${go ? 'button' : 'div'}>`;
+
+// How a field renders, inferred from its name and type.
+const SECRET_FIELDS = new Set(['password', 'cvv']);
+const MASKED_FIELDS = new Set(['card_number', 'card_no', 'account_number', 'aadhar', 'pan_number', 'bank_account']);
+const ID_FIELDS = new Set(['ifsc_code', 'gst_number', 'policy_number', 'registration_number', 'branch_code', 'serial_no', 'login_id', 'user_id_bank']);
+const PERSON_FIELDS = new Set(['family_member_id', 'father_id', 'mother_id']);
+const INT_FIELDS = new Set(['rooms_count', 'equity_shares', 'quantity', 'employee_count', 'loan_term_years', 'loan_term_months', 'premium_paying_term', 'loan_tenure_years', 'repeat_interval', 'related_record_id', 'bill_generation_date', 'payment_due_date']);
+const STATUS_BAD = new Set(['lapsed', 'overdue', 'expired', 'blocked', 'lost', 'stolen', 'high']);
+const STATUS_DONE = new Set(['closed', 'matured', 'surrendered', 'sold', 'completed', 'cancelled', 'low', 'not applicable']);
+
+function fieldFormat(field) {
+    const n = field.name;
+    if (SECRET_FIELDS.has(n)) return 'secret';
+    if (MASKED_FIELDS.has(n)) return 'masked';
+    if (PERSON_FIELDS.has(n)) return 'person';
+    if (ID_FIELDS.has(n)) return 'id';
+    if (field.type === 'date') return 'date';
+    if (field.type === 'datetime-local') return 'datetime';
+    if (field.type === 'file') return 'file';
+    if (n === 'total_area') return 'area';
+    if (/percent|rate/.test(n)) return 'pct';
+    if (INT_FIELDS.has(n)) return 'int';
+    if (field.type === 'number') return 'money';
+    if (/status$|^priority$|^condition$/.test(n)) return 'status';
+    if (/^(is_|has_)|^loan_on_property$/.test(n)) return 'bool';
+    if (field.type === 'textarea') return 'text-block';
+    return 'text';
+}
+const STATUS_GOOD = new Set(['active', 'paid', 'registered', 'done', 'excellent', 'good']);
+const STATUS_WAIT = new Set(['pending', 'medium', 'fair', 'hold', 'not registered']);
+function statusHtml(v) {
+    if (isBlank(v)) return '<span class="muted">—</span>';
+    const k = String(v).toLowerCase();
+    const c = STATUS_BAD.has(k) ? 'rose' : STATUS_GOOD.has(k) ? 'green' : STATUS_WAIT.has(k) ? 'amber' : 'slate';
+    return `<span class="tag c-${c}">${esc(capital(v))}</span>`;
+}
+
+const GLOBAL_LABELS = {
+    family_member_id: 'Who', email: 'Email', phone: 'Phone', notes: 'Notes', status: 'Status', category: 'Category',
+    remarks: 'Remarks', other_documents: 'Documents', occupation: 'Occupation', address: 'Address', gender: 'Gender',
+    relationship: 'Relationship', date_of_birth: 'Born', ifsc_code: 'IFSC', blood_group: 'Blood group', designation: 'Designation',
+    state: 'State', brand: 'Brand', model: 'Model', location: 'Location', condition: 'Condition', industry: 'Industry',
+    website: 'Website', branch: 'Branch', branch_code: 'Branch code', description: 'Description', narration: 'Narration',
+};
+
+// Identity colours: small tinted icon chips give each section a face without colouring text.
+const chip = (inner, color = 'slate', { round = false, text = false } = {}) =>
+    `<span class="chip c-${color}${round ? ' chip-round' : ''}${text ? ' chip-text' : ''}" aria-hidden="true">${inner}</span>`;
+const chipIcon = (name, color) => chip(icon(name), color);
+const chipText = (t, color, round = false) => chip(esc(String(t || '?').replace(/[^A-Za-z0-9]/g, '').slice(0, 2).toUpperCase() || '?'), color, { round, text: true });
+const genHue = (rel) => {
+    const k = String(rel || '').toLowerCase();
+    if (['grandfather', 'grandmother'].includes(k)) return 'slate';
+    if (['father', 'mother'].includes(k)) return 'violet';
+    if (['self', 'spouse', 'brother', 'sister'].includes(k)) return 'blue';
+    if (['son', 'daughter'].includes(k)) return 'green';
+    return 'amber';
+};
+
+/* Leading chip for each row (and the sheet header) per table. */
+const LEAD = {
+    properties: (r) => chipIcon({ Residential: 'house', Commercial: 'building-2', Agricultural: 'sprout', Industrial: 'factory' }[r.property_type] || 'building', 'green'),
+    assets: (r) => chipIcon({ Vehicle: 'car', Jewelry: 'gem', Electronics: 'laptop', Furniture: 'sofa', Appliance: 'refrigerator' }[r.asset_type] || 'package', 'amber'),
+    banking_details: (r) => chipText(initials(r.bank_name || r.name), 'teal'),
+    cards: (r) => chipIcon('credit-card', r.card_type === 'Credit' ? 'violet' : 'teal'),
+    stocks: (r) => chipText(r.stock_name || r.name, 'blue'),
+    shareholdings: (r) => chipText(initials(r.company_name), 'orange'),
+    loans: (r) => chipIcon({ Home: 'house', Vehicle: 'car', Education: 'graduation-cap', Property: 'building' }[r.loan_type] || 'hand-coins', 'rose'),
+    policies: (r) => chipIcon({ Life: 'heart-pulse', Health: 'stethoscope', Medical: 'stethoscope', 'Critical Illness': 'stethoscope', Car: 'car', Bike: 'bike', Home: 'house', Travel: 'plane' }[r.insurance_type] || 'shield', 'violet'),
+    income_sheet: (r) => r.transaction_type === 'Debit' ? chipIcon('arrow-up-right', 'slate') : chipIcon('arrow-down-left', 'green'),
+    reminders: (r) => {
+        const done = ['Completed', 'Cancelled'].includes(r.status);
+        return chipIcon(done ? 'check' : 'bell', done ? 'slate' : daysFromToday(r.reminder_date) < 0 ? 'rose' : 'amber');
+    },
+    family_members: (r) => chip(esc(initials(r.name)), genHue(r.relationship), { round: true, text: true }),
+    personal_info: (r) => chip(esc(initials(r.name)), 'blue', { round: true, text: true }),
+};
+
+/* ─── Cashflow rules ───────────────────────────────────────────────────
+   Most bank movement is neither income nor spending (company loans, family, own accounts), so every figure goes through
+   these groups. `review` is whatever has no usable category yet; it is shown on its own and never counted. */
+const CASH_GROUPS = {
+    income: ['Income', ['Salary', 'Business Income', 'Rental Income', 'Investment Returns', 'Commission', 'Other Income']],
+    spending: ['Spending', ['Housing', 'Food', 'Transportation', 'Travel', 'Utilities', 'Healthcare', 'Education', 'Entertainment', 'Shopping', 'Personal Care', 'Insurance', 'Loan EMI', 'Loan Interest', 'Card Bills', 'Taxes', 'Cash', 'Other Expense']],
+    moved: ['Money moved', ['Companies', 'People', 'Family', 'Own Accounts', 'Investments', 'Property', 'Fixed Deposits', 'Bank Loans', 'Business Expense', 'Savings']],
+    review: ['Review', ['Unclassified']],
+};
+const CASH_GROUP_OF = new Map(Object.entries(CASH_GROUPS).flatMap(([g, [, cats]]) => cats.map(c => [c.toLowerCase(), g])));
+const NOTE_KEYS = new Set(['Account', 'Card', 'Ledger', 'For', 'Statement', 'Balance', 'Ref']);
+
+/** An entry's origin, read from its `Key: value` note lines; lines without a known key stay as plain notes. */
+function parseNotes(notes) {
+    const keys = {}, rest = [];
+    for (const line of String(notes ?? '').split(/\r?\n/)) {
+        const m = /^([A-Z][a-z]+): (.*)$/.exec(line);
+        if (m && NOTE_KEYS.has(m[1]) && !(m[1] in keys)) keys[m[1]] = m[2].trim(); else rest.push(line);
+    }
+    return { keys, rest: rest.join('\n').trim() };
+}
+
+/** A line imported from a bank or card statement. What the bank printed can't be changed or deleted, only the category, which is ours. */
+const isStatement = (table, r) => table === 'income_sheet' && /^Ref: cf-/m.test(r?.notes || '');
+
+/** Everything the cashflow needs to know about a row, worked out once per row. */
+const _cash = new WeakMap();
+function cashOf(r) {
+    let c = _cash.get(r);
+    if (c) return c;
+    const { keys } = parseNotes(r.notes);
+    const day = String(r.entry_date ?? '').slice(0, 10);
+    const [y, m] = /^\d{4}-\d{2}/.test(day) ? day.split('-').map(Number) : [0, 0];
+    const amount = Math.abs(toNum(r.amount) || 0);
+    const credit = r.transaction_type === 'Credit';
+    const category = String(r.category ?? '').trim();
+    const group = CASH_GROUP_OF.get(category.toLowerCase()) || 'review';
+    c = {
+        card: !!keys.Card, where: keys.Card || keys.Account || '', owner: keys.For || '', balance: toNum(keys.Balance), after: null,
+        name: String(r.narration ?? '').trim() || 'No name',
+        day, month: y * 12 + m - 1, fy: m >= 4 ? y : y - 1, dated: y > 0,
+        amount, inn: credit ? amount : 0, out: credit ? 0 : amount, group, category: group === 'review' ? 'Unclassified' : category,
+        income: group === 'income' ? (credit ? amount : -amount) : 0,
+        spending: group === 'spending' ? (credit ? -amount : amount) : 0,
+    };
+    _cash.set(r, c);
+    return c;
+}
+const NO_ACCOUNT = 'No account';
+const NO_CASH_FILTER = { bucket: null, cat: null, flow: null, owner: null };
+/** Entries above this get their own box over the list. */
+const CASH_BIG = 50000;
+/** Short bank names, the way the statement accounts are named ("SBI 1234", "Amex 56789"). */
+const BANK_SHORT = [[/state bank/i, 'SBI'], [/american express|^amex/i, 'Amex'], [/^indus ?(ind|bank)/i, 'IndusInd'], [/indian overseas/i, 'IOB'], [/^kotak/i, 'Kotak'], [/^yes\b/i, 'Yes Bank'], [/punjab national/i, 'PNB'], [/bank of baroda/i, 'BoB']];
+const bankShort = (v) => { const s = String(v ?? '').trim(); const hit = BANK_SHORT.find(([re]) => re.test(s)); return hit ? hit[1] : s.replace(/\s+bank(\s+(ltd\.?|limited))?$/i, '') || s; };
+const cashOwner = (c) => ['Personal', 'Company', 'Common'].includes(c.owner) ? c.owner : 'Others';
+const cashHue = (name) => ['teal', 'blue', 'violet', 'amber', 'rose', 'green', 'orange'][[...name].reduce((h, ch) => (h * 31 + ch.charCodeAt(0)) >>> 0, 0) % 7];
+/** A flow filter is `inn|` or `out|` for everything one way, or `out|some name` for one name. */
+const cashFlowKey = (flow) => { const at = String(flow || '').indexOf('|'); return at < 0 ? {} : { side: flow.slice(0, at), id: flow.slice(at + 1) }; };
+const monthName = (i, opts = { month: 'short', year: 'numeric' }) => new Date(Math.floor(i / 12), i % 12, 1).toLocaleDateString('en-IN', opts);
+const fyName = (y) => `FY ${y}–${String((y + 1) % 100).padStart(2, '0')}`;
+
+/* Income and spending of the latest month with bank entries. */
+const latestMonth = (rows) => {
+    const bank = rows.map(cashOf).filter(c => c.dated && !c.card);
+    if (!bank.length) return null;
+    const last = bank.reduce((a, c) => Math.max(a, c.month), 0);
+    const m = bank.filter(c => c.month === last);
+    return { label: monthName(last, { month: 'long' }), income: sum(m, c => c.income), spending: sum(m, c => c.spending) };
+};
+/* The money headline above each table: [label, value, delta?][]. Cashflow has its own page (renderCashflow). */
+const isYes = (v) => v === true || /^(yes|true)$/i.test(String(v ?? ''));
+const SUMMARY = {
+    properties: (rows) => [['Total value', money(sum(rows, r => r.property_value), { compact: true })], ['On loan', money(sum(rows.filter(r => isYes(r.loan_on_property)), r => r.loan_amount), { compact: true })], ['Rent / mo', money(sum(rows, r => r.monthly_rent))]],
+    assets: (rows) => [['Value', money(sum(rows, r => toNum(r.current_value) ?? toNum(r.purchase_price)), { compact: true })], ['Bought for', money(sum(rows, r => r.purchase_price), { compact: true })], ['Under warranty', rows.filter(r => (daysFromToday(r.warranty_expiry_date) ?? -1) >= 0).length]],
+    banking_details: (rows) => [['Savings', rows.filter(r => r.account_type === 'Savings').length], ['Current', rows.filter(r => r.account_type === 'Current').length], ['Deposits', rows.filter(r => /deposit/i.test(r.account_type || '')).length]],
+    cards: (rows) => [['Credit', rows.filter(r => r.card_type === 'Credit').length], ['Debit', rows.filter(r => r.card_type === 'Debit').length], ['Expiring in 90 days', rows.filter(r => { const n = daysFromToday(r.expiry_date); return n !== null && n >= 0 && n <= 90; }).length]],
+    loans: (rows, a) => {
+        const act = rows.filter(r => ['Active', 'Overdue'].includes(r.loan_status));
+        return [['Outstanding', money(act.reduce((t, l) => t + a.loanOutstanding(l), 0), { compact: true })], ['EMIs / mo', money(sum(act, l => l.emi_amount))], ['Active', act.length]];
+    },
+    policies: (rows) => {
+        const act = rows.filter(p => (p.policy_status || 'Active') === 'Active');
+        const perYear = { Monthly: 12, Quarterly: 4, 'Half-yearly': 2, Annual: 1 };
+        return [['Life cover', money(sum(act, p => p.death_sum_assured), { compact: true })], ['Health cover', money(sum(act.filter(p => ['Health', 'Medical', 'Critical Illness'].includes(p.insurance_type)), p => p.sum_insured), { compact: true })], ['Premiums / yr', money(sum(act, p => (toNum(p.premium_amount) || 0) * (perYear[p.premium_mode] || 1)))]];
+    },
+    shareholdings: (rows, a) => {
+        const cos = a.groupCompanies(rows);
+        const top = [...cos].sort((x, y) => y.stake - x.stake)[0];
+        const selfIds = new Set((a._familyMembers || []).filter(m => (m.relationship || '').toLowerCase() === 'self').map(m => String(m.id)));
+        return [['Unlisted holdings', money(sum(rows, r => r.current_value), { compact: true })], ['Companies', cos.length],
+            ['Largest stake', top ? pct(top.stake, { dec: top.stake % 1 ? 1 : 0 }) : '—', top ? esc(top.name) : ''],
+            ['Yours', money(sum(rows.filter(r => selfIds.has(String(r.family_member_id))), r => r.current_value), { compact: true })]];
+    },
+    reminders: (rows) => {
+        const pend = rows.filter(r => ['Pending', 'Active'].includes(r.status));
+        const n = (r) => daysFromToday(r.reminder_date);
+        return [['Overdue', pend.filter(r => n(r) < 0).length], ['This week', pend.filter(r => n(r) >= 0 && n(r) <= 7).length], ['Done', rows.filter(r => r.status === 'Completed').length]];
+    },
+};
+
+/* How each table looks — list columns (`f` field, `label`, `p` priority: 3 hides ≤1100px, 2 hides ≤640px,
+   `rel` relative date, or computed `value`/`render`), detail/form `groups` ([title, fields, { when: [field, value] }]),
+   sheet `facts` and labels. Fields not named in `groups` still appear under "More". One place to change a table's UI. */
+const VIEW = {
+    personal_info: {
+        noun: 'profile',
+        labels: { name: 'Name', is_self: 'This is me', aadhar: 'Aadhaar', father_name: 'Father', mother_name: 'Mother', current_address: 'Current address', permanent_address: 'Permanent address' },
+        list: ['name', 'phone', { f: 'email', p: 3 }, { f: 'blood_group', p: 2 }, { f: 'date_of_birth', p: 2 }],
+        groups: [['Identity', ['name', 'gender', 'date_of_birth', 'blood_group', 'designation', 'is_self']], ['Parents', ['father_name', 'mother_name']], ['Contact', ['phone', 'email', 'current_address', 'permanent_address']], ['IDs', ['aadhar']]],
+    },
+    family_members: {
+        noun: 'member',
+        labels: { name: 'Name', is_alive: 'Alive', father_id: 'Father', mother_id: 'Mother' },
+        list: ['name', 'relationship', { f: 'date_of_birth', p: 2 }, { f: 'phone', p: 3 }, { f: 'occupation', p: 3 }],
+        groups: [['Basics', ['name', 'relationship', 'gender', 'date_of_birth', 'is_alive', 'occupation']], ['Parents', ['father_id', 'mother_id']], ['Contact', ['phone', 'email', 'address']]],
+    },
+    properties: {
+        noun: 'property',
+        labels: { name: 'Name', property_type: 'Type', property_address: 'Address', property_value: 'Value', owner_user: 'Owner', property_holder_name: 'Holder', total_area: 'Area', rooms_count: 'Rooms', registration_fees: 'Registration fees', payment_type: 'Paid by', amount: 'Amount paid', loan_on_property: 'Loan on it', income_from_property: 'Rental income', loan_from_bank: 'Lender', loan_amount: 'Loan', loan_tenure_years: 'Tenure (years)', emi_amount: 'EMI', loan_start_date: 'Loan start', loan_end_date: 'Loan end', loan_status: 'Loan status', tenant_name: 'Tenant', rent_agreement_start_date: 'Lease start', rent_agreement_end_date: 'Lease end', monthly_rent: 'Rent / mo', monthly_maintenance: 'Maintenance / mo', remark: 'Remarks', registration_status: 'Registration' },
+        list: ['name', 'property_type', { f: 'state', p: 3 }, { f: 'family_member_id', p: 3 }, 'property_value'],
+        facts: ['property_value', 'loan_amount', 'monthly_rent'],
+        groups: [
+            ['Basics', ['name', 'family_member_id', 'property_type', 'state', 'property_address', 'total_area', 'rooms_count']],
+            ['Ownership', ['owner_user', 'property_holder_name', 'registration_status', 'mutation']],
+            ['Purchase', ['property_value', 'registration_fees', 'payment_type', 'amount', 'loan_on_property']],
+            ['Loan', ['loan_from_bank', 'loan_amount', 'loan_tenure_years', 'emi_amount', 'total_emi', 'total_emi_payment', 'loan_start_date', 'loan_end_date', 'loan_status'], { when: ['loan_on_property', 'Yes'] }],
+            ['Rental', ['tenant_name', 'monthly_rent', 'rent_agreement_start_date', 'rent_agreement_end_date', 'monthly_maintenance', 'income_from_property', 'total_income'], { collapsed: true }],
+            ['Notes', ['remark', 'other_documents']],
+        ],
+    },
+    assets: {
+        noun: 'asset',
+        labels: { name: 'Name', asset_type: 'Type', asset_category: 'Category', current_value: 'Value', purchase_price: 'Price', purchase_date: 'Bought', serial_no: 'Serial no.', owner_user: 'Owner', has_insurance: 'Insured', has_warranty: 'Under warranty', warranty_expiry_date: 'Warranty until', insurance_expiry_date: 'Insured until', insurance_provider: 'Insurer' },
+        list: ['name', 'asset_type', { f: 'brand', p: 3 }, { f: 'family_member_id', p: 3 }, 'current_value', { f: 'warranty_expiry_date', label: 'Warranty', rel: true, p: 2 }],
+        facts: ['current_value', 'purchase_price', 'warranty_expiry_date'],
+        groups: [
+            ['Basics', ['name', 'asset_type', 'asset_category', 'brand', 'model', 'family_member_id', 'owner_user']],
+            ['Value', ['purchase_date', 'purchase_price', 'current_value', 'condition']],
+            ['Where', ['location', 'serial_no', 'has_warranty', 'has_insurance']],
+            ['Warranty', ['warranty_expiry_date'], { when: ['has_warranty', 'Yes'] }],
+            ['Insurance', ['insurance_provider', 'insurance_expiry_date'], { when: ['has_insurance', 'Yes'] }],
+            ['Notes', ['remarks', 'other_documents']],
+        ],
+    },
+    banking_details: {
+        noun: 'account',
+        labels: { name: 'Name', bank_name: 'Bank', account_type: 'Type', account_number: 'Account no.', user_id_bank: 'Login ID', mail_id: 'Email', contact_no: 'Phone', card_type: 'Card', card_no: 'Card no.', card_expiry: 'Card expiry', account_holder: 'Holder' },
+        list: ['name', 'bank_name', { f: 'account_type', p: 2 }, 'account_number', { f: 'family_member_id', p: 3 }],
+        groups: [
+            ['Account', ['name', 'bank_name', 'account_type', 'family_member_id', 'account_holder', 'account_number', 'ifsc_code', 'branch', 'branch_code']],
+            ['Access', ['user_id_bank', 'password']],
+            ['Contact', ['contact_no', 'mail_id']],
+            ['Card', ['card_type', 'card_no', 'card_expiry']],
+        ],
+    },
+    stocks: {
+        noun: 'holding',
+        title: (r) => r.stock_name || r.name,
+        labels: { stock_name: 'Symbol', name: 'Name', quantity: 'Qty', at_price: 'Avg price', value: 'Manual price', investment_type: 'Type', entity_name: 'Entity', filter_name: 'Tag' },
+        list: [
+            { key: 'symbol', label: 'Symbol', primary: true, value: (r) => (r.stock_name || '').toLowerCase(), render: (r, a) => { const name = a.stockDisplayName(r); return `${esc(r.stock_name || name || '—')}${r.stock_name && name && name !== r.stock_name ? `<span class="cell-sub">${esc(name)}</span>` : ''}`; } },
+            { key: 'shares', label: 'Qty', num: true, p: 2, value: (r) => toNum(r.quantity), render: (r) => isBlank(r.quantity) ? '<span class="muted">—</span>' : Number(r.quantity).toLocaleString('en-IN') },
+            { key: 'price', label: 'Price', num: true, p: 2, value: (r, a) => a._stockCalc(r).price, render: (r, a) => { const c = a._stockCalc(r); return c.livePrice == null && c.manualPrice != null ? `<span class="muted" title="Manual price — no live quote">${money(c.price, { dec: 2 })}<span class="sr-only"> (manual)</span></span>` : money(c.price, { dec: 2 }); } },
+            { key: 'pct', label: 'Day', num: true, p: 2, value: (r, a) => a._stockCalc(r).changePct, render: (r, a) => pct(a._stockCalc(r).changePct, { signed: true }) },
+            { key: 'cv', label: 'Value', num: true, value: (r, a) => a._stockCalc(r).currentValue, render: (r, a) => money(a._stockCalc(r).currentValue) },
+            { key: 'hv', label: 'Invested', num: true, p: 3, value: (r, a) => a._stockCalc(r).holdValue, render: (r, a) => money(a._stockCalc(r).holdValue) },
+            { key: 'pnl', label: 'P&L', num: true, value: (r, a) => a._stockCalc(r).pnl, render: (r, a) => { const c = a._stockCalc(r); return money(c.pnl, { signed: true }) + (c.pnl != null && c.holdValue ? `<span class="pct-sub">${pct(c.pnl / c.holdValue * 100, { signed: true, dec: 1 })}</span>` : ''); } },
+            { f: 'family_member_id', p: 3 },
+        ],
+        facts: [(r, a) => ['Value', money(a._stockCalc(r).currentValue)], (r, a) => ['P&L', money(a._stockCalc(r).pnl, { signed: true })], 'at_price'],
+        groups: [['Holding', ['stock_name', 'name', 'family_member_id', 'quantity', 'at_price']], ['More', ['investment_type', 'status', 'value', 'entity_name', 'filter_name']]],
+    },
+    shareholdings: {
+        noun: 'shareholding',
+        title: (r) => r.company_name || r.holder_name,
+        labels: { company_name: 'Company', holder_name: 'Holder', shareholding_percent: 'Stake', equity_shares: 'Shares', current_value: 'Value', entity_type: 'Entity', share_holding_certificate_status: 'Certificate', loan_amount: 'Loan', filter_name: 'Tag' },
+        list: ['company_name', 'holder_name', { f: 'entity_type', p: 3 }, 'shareholding_percent', { f: 'equity_shares', p: 2 }, 'current_value'],
+        facts: ['current_value', 'shareholding_percent', 'equity_shares'],
+        badge: () => 'Unlisted',
+        zeroIsBlank: ['equity_shares'],
+        groups: [['Basics', ['company_name', 'holder_name', 'family_member_id', 'shareholding_percent', 'equity_shares', 'current_value']], ['More', ['entity_type', 'share_holding_certificate_status', 'loan_amount', 'remarks', 'filter_name']]],
+    },
+    loans: {
+        noun: 'loan',
+        labels: { name: 'Name', lender_name: 'Lender', borrower_name: 'Borrower', loan_type: 'Type', loan_amount: 'Amount', interest_rate: 'Rate', emi_amount: 'EMI', loan_status: 'Status', next_payment_date: 'Next EMI', loan_term_years: 'Term (years)', loan_term_months: 'Term (months)', loan_start_date: 'Start', loan_end_date: 'End', account_number: 'Account no.', bank_branch: 'Branch', contact_number: 'Phone', contact_person: 'Contact' },
+        list: ['name', { f: 'lender_name', p: 2 }, 'loan_amount', { f: 'interest_rate', p: 2 }, 'emi_amount', { f: 'next_payment_date', rel: true, p: 2 }, { f: 'loan_status', p: 3 }],
+        facts: [(r, a) => ['Outstanding', money(a.loanOutstanding(r))], 'emi_amount', 'interest_rate'],
+        groups: [
+            ['Basics', ['name', 'loan_type', 'lender_name', 'borrower_name', 'family_member_id', 'loan_status']],
+            ['Terms', ['loan_amount', 'interest_rate', 'loan_term_years', 'loan_term_months', 'emi_amount', 'loan_start_date', 'loan_end_date', 'next_payment_date']],
+            ['More', ['account_number', 'bank_branch', 'guarantor', 'contact_person', 'contact_number', 'email', 'collateral', 'purpose']],
+            ['Notes', ['notes']],
+        ],
+    },
+    policies: {
+        noun: 'policy',
+        labels: { name: 'Name', insurance_type: 'Type', service_provider: 'Insurer', policy_name: 'Plan', policy_number: 'Policy no.', insured_person_name: 'Insured', policy_status: 'Status', premium_amount: 'Premium', premium_mode: 'Paid', premium_paying_term: 'Paying term', total_premium_amount: 'Total premium', policy_start_date: 'Start', policy_last_payment_date: 'Last paid', date_of_maturity: 'Matures', maturity_status: 'Maturity', death_sum_assured: 'Life cover', sum_insured: 'Sum insured', bonus_or_additional: 'Bonus', nominees: 'Nominees', nominees_share_percent: 'Nominee share', relation_with_nominees: 'Nominee relation', login_id: 'Login ID', other_documents: 'Notes' },
+        list: [
+            'name', 'insurance_type', { f: 'service_provider', p: 3 },
+            { key: 'cover', label: 'Cover', num: true, value: (r) => toNum(r.death_sum_assured) ?? toNum(r.sum_insured), render: (r) => money(toNum(r.death_sum_assured) ?? toNum(r.sum_insured)) },
+            { key: 'premium', label: 'Premium', num: true, p: 2, value: (r) => toNum(r.premium_amount), render: (r) => isBlank(r.premium_amount) ? '<span class="muted">—</span>' : `${money(r.premium_amount)}${r.premium_mode && r.premium_mode !== 'Annual' ? `<span class="cell-sub">${esc(String(r.premium_mode).toLowerCase())}</span>` : ''}` },
+            { f: 'date_of_maturity', p: 3 },
+        ],
+        facts: [(r) => ['Cover', money(toNum(r.death_sum_assured) ?? toNum(r.sum_insured))], 'premium_amount', 'date_of_maturity'],
+        groups: [
+            ['Basics', ['name', 'insurance_type', 'service_provider', 'policy_name', 'policy_number', 'family_member_id', 'insured_person_name', 'policy_status']],
+            ['Premium', ['premium_amount', 'premium_mode', 'premium_paying_term', 'total_premium_amount', 'policy_start_date', 'policy_last_payment_date']],
+            ['Cover', ['death_sum_assured', 'sum_insured', 'bonus_or_additional', 'date_of_maturity', 'maturity_status']],
+            ['Nominees', ['nominees', 'relation_with_nominees', 'nominees_share_percent']],
+            ['Access', ['login_id', 'password']],
+            ['Notes', ['other_documents']],
+        ],
+    },
+    income_sheet: {
+        noun: 'entry',
+        title: (r) => r.narration,
+        labels: { entry_date: 'Date', transaction_type: 'In / out', amount: 'Amount' },
+        list: [
+            { f: 'entry_date', label: 'Date' }, { f: 'narration', primary: true },
+            { f: 'category', p: 2, render: (r) => cashOf(r).group === 'review' ? `<span class="tag c-amber">${esc(r.category || 'Unclassified')}</span>` : esc(r.category) },
+            { key: 'where', label: 'Account', p: 3, value: (r) => cashOf(r).where.toLowerCase() || null,
+                render: (r) => { const c = cashOf(r); return c.where ? `${esc(c.where)}${c.owner ? `<span class="cell-sub">${esc(c.owner)}</span>` : ''}` : '<span class="muted">—</span>'; } },
+            { key: 'amount', label: 'Amount', num: true, value: (r) => (r.transaction_type === 'Debit' ? -1 : 1) * (toNum(r.amount) || 0), render: (r) => r.transaction_type === 'Debit' ? money(-Math.abs(toNum(r.amount) || 0)) : money(Math.abs(toNum(r.amount) || 0), { signed: true }) },
+            { key: 'balance', label: 'Balance', num: true, p: 2, value: (r) => cashOf(r).balance ?? cashOf(r).after, render: (r) => money(cashOf(r).balance ?? cashOf(r).after) },
+            { f: 'family_member_id', p: 3 },
+        ],
+        groups: [['', ['entry_date', 'transaction_type', 'amount', 'narration', 'category', 'family_member_id', 'notes']]],
+        // The note's origin lines read as fields of their own; `Ref` only matters to the importer.
+        sheetRows: {
+            category: (r) => [['Category', isStatement('income_sheet', r)
+                ? `<select id="sheetCategory" class="input" aria-label="Category">${Object.values(CASH_GROUPS).map(([label, cats]) => `<optgroup label="${label}">${cats.map(c => `<option${c === cashOf(r).category ? ' selected' : ''}>${c}</option>`).join('')}</optgroup>`).join('')}</select>`
+                : esc(r.category)]],
+            notes: (r) => {
+                const { keys, rest } = parseNotes(r.notes);
+                return [...Object.entries(keys).filter(([k]) => k !== 'Ref').map(([k, v]) => [k, k === 'Balance' && toNum(v) !== null ? money(v, { dec: 2 }) : esc(v)]),
+                    ...(rest ? [['Notes', esc(rest)]] : [])];
+            },
+        },
+    },
+    reminders: {
+        noun: 'reminder',
+        title: (r) => r.title,
+        labels: { title: 'Title', reminder_date: 'When', reminder_type: 'Type', priority: 'Priority', repeat_type: 'Repeats', repeat_interval: 'Every', related_table: 'Related to', related_record_id: 'Record', files: 'Attachments' },
+        list: ['title', { f: 'reminder_date', value: (r) => (['Completed', 'Cancelled'].includes(r.status) ? 1e13 : 0) + (parseDate(r.reminder_date)?.getTime() ?? 0), render: (r, a) => ['Completed', 'Cancelled'].includes(r.status) ? `${esc(fmtDate(r.reminder_date))} <span class="sr-only">(${esc(r.status.toLowerCase())})</span>` : a.formatValue({ name: 'reminder_date', type: 'datetime-local' }, r.reminder_date, r, { list: true, rel: true }) }, { f: 'reminder_type', p: 2 }, { f: 'priority', p: 2 }],
+        groups: [['Basics', ['title', 'reminder_date', 'reminder_type', 'priority', 'repeat_type', 'repeat_interval']], ['More', ['description', 'status', 'related_table', 'related_record_id', 'files']]],
+    },
+    cards: {
+        noun: 'card',
+        title: (r) => [r.bank_name, r.card_network].filter(Boolean).join(' ') || 'Card',
+        labels: { card_type: 'Type', card_network: 'Network', bank_name: 'Bank', card_holder_name: 'Name on card', card_number: 'Number', expiry_date: 'Expires', cvv: 'CVV', daily_limit: 'Limit', bill_generation_date: 'Bill day', payment_due_date: 'Due day', files: 'Images' },
+        list: [
+            { key: 'card', label: 'Card', primary: true, value: (r) => (r.bank_name || '').toLowerCase(), render: (r) => `${esc(r.bank_name || 'Card')}${r.card_network ? `<span class="cell-sub">${esc(r.card_network)}</span>` : ''}` },
+            { f: 'card_type', p: 2 }, 'card_number', { f: 'family_member_id', p: 3 },
+            { f: 'expiry_date', render: (r) => { const d = parseDate(r.expiry_date); if (!d) return '<span class="muted">—</span>'; const n = daysFromToday(d); const s = `${String(d.getMonth() + 1).padStart(2, '0')}/${String(d.getFullYear()).slice(2)}`; return n < 60 ? `<span class="${n < 0 ? 'neg' : 'warn'}">${s}</span>` : s; } },
+            { f: 'payment_due_date', label: 'Due', p: 3, render: (r) => isBlank(r.payment_due_date) ? '<span class="muted">—</span>' : `${r.payment_due_date}${['th', 'st', 'nd', 'rd'][(r.payment_due_date % 100 - 20) % 10] || ['th', 'st', 'nd', 'rd'][r.payment_due_date % 100] || 'th'}` },
+        ],
+        facts: ['expiry_date', 'payment_due_date', 'daily_limit'],
+        groups: [['Card', ['family_member_id', 'bank_name', 'card_network', 'card_type', 'card_holder_name', 'card_number', 'expiry_date', 'status']], ['Billing', ['bill_generation_date', 'payment_due_date', 'daily_limit']], ['Access', ['cvv']], ['Notes', ['notes', 'files']]],
+    },
+};
+
 class DataManager {
     constructor() {
         this.currentSection = 'dashboard';
         this.currentTable = null;
         this.editingRecord = null;
         this.currentPage = 1;
-        this.recordsPerPage = 10;
+        this.recordsPerPage = 50;
         this.filteredData = [];
         this.tables = this.initializeTables();
         this.sampleData = this.getSampleData();
@@ -18,7 +461,7 @@ class DataManager {
         // API Configuration - must be set BEFORE loadActivityLog
         this.API_BASE_URL = (typeof window.API_BASE_URL !== 'undefined' && window.API_BASE_URL) ? window.API_BASE_URL : '';
         window.API_BASE_URL = this.API_BASE_URL;
-        console.log('🔌 API Base URL:', this.API_BASE_URL);
+        log('🔌 API Base URL:', this.API_BASE_URL);
 
         // Loading overlay management (prevents flicker with multiple API calls)
         this._loadingCount = 0;
@@ -49,7 +492,7 @@ class DataManager {
 
 
     // Helper method for API requests to PostgreSQL
-    async apiRequest(endpoint, method = 'GET', data = null, { showLoader = true } = {}) {
+    async apiRequest(endpoint, method = 'GET', data = null, { showLoader = true, quiet = false } = {}) {
         const url = `${this.API_BASE_URL}${endpoint}`;
         const token = window.dashboardAuth?.token || '';
         const options = {
@@ -63,6 +506,8 @@ class DataManager {
         if (data) {
             options.body = JSON.stringify(data);
         }
+        // Any write makes cached reads stale.
+        if (method !== 'GET') { this._tableCache?.clear(); this._dashboardStatsCache = null; }
 
         if (showLoader) this.beginLoading('Loading');
 
@@ -104,17 +549,19 @@ class DataManager {
                         }
                     }
                     this.showToast('Session expired. Please log in again.', 'error');
-                } else {
+                } else if (!quiet) {
                     this.showToast(message, 'error');
                 }
 
-                throw new Error(message);
+                const err = new Error(message);
+                err._handled = true; // already shown; the catch below must not toast it again
+                throw err;
             }
 
             return result;
         } catch (error) {
             console.error('API Error:', error);
-            if (!error._handled) {
+            if (!error._handled && !quiet) {
                 this.showToast(error.message || 'An error occurred', 'error');
             }
             throw error;
@@ -186,117 +633,25 @@ class DataManager {
     }
 
     init() {
-        console.log('🚀 Initializing Premium Personal Dashboard...');
-
-        this.beginLoading('Loading');
-
+        this.beginLoading();
+        // One tick so the DOM and saved auth settle; no artificial delay.
         setTimeout(() => {
             try {
-                this.loadTheme();
                 this.initializeData();
                 this.initializeEventListeners();
-                this.showSection('dashboard');
-                if (window.dashboardAuth?.token) {
-                    this.updateDashboardStats();
-                    this.updateWelcomeStats();
-                    this.loadUpcomingReminders();
-                }
-                console.log('✅ Premium Personal Dashboard initialization complete');
+                this.initShell();
             } catch (error) {
-                console.error('❌ Initialization error:', error);
-                this.showToast('Dashboard loaded with some limitations', 'warning');
+                console.error('Initialization error:', error);
             } finally {
                 this.endLoading();
-                this.showSection('dashboard');
             }
-        }, 800);
+        }, 0);
     }
 
-    async loadUpcomingReminders() {
-        if (!window.dashboardAuth?.token) return;
-
-        const container = document.getElementById('upcomingReminders');
-        if (!container) return;
-
-        try {
-            // Force refresh to get latest reminders (bypass cache)
-            const payload = await this.fetchDashboardStats({ force: true });
-            const items = Array.isArray(payload?.upcomingReminders) ? payload.upcomingReminders : [];
-
-            // Separate into overdue and upcoming (check for 'Pending' status)
-            const now = new Date();
-            const activeItems = items.filter(r => r.status === 'Pending');
-            const overdue = activeItems.filter(r => new Date(r.reminder_date) < now);
-            const upcoming = activeItems.filter(r => new Date(r.reminder_date) >= now);
-
-            if (items.length === 0) {
-                container.innerHTML = `
-                    <div class="empty-state">
-                        <div class="empty-icon">🔔</div>
-                        <h3>No Reminders</h3>
-                        <p>Create a reminder to get started</p>
-                        <button class="btn btn-primary" onclick="app.showSection('reminders'); app.showRecordForm();">
-                            <span>Create Reminder</span>
-                        </button>
-                    </div>
-                `;
-                return;
-            }
-
-            let html = '';
-
-            // Show overdue section if any
-            if (overdue.length > 0) {
-                html += `
-                    <div class="reminder-section">
-                        <div class="reminder-section-header overdue">
-                            <i data-lucide="alert-circle" width="14" height="14"></i>
-                            <span>Overdue (${overdue.length})</span>
-                        </div>
-                        ${overdue.map(r => this.createReminderItem(r, true)).join('')}
-                    </div>
-                `;
-            }
-
-            // Show upcoming section if any
-            if (upcoming.length > 0) {
-                html += `
-                    <div class="reminder-section">
-                        <div class="reminder-section-header">
-                            <i data-lucide="clock" width="14" height="14"></i>
-                            <span>Upcoming (${upcoming.length})</span>
-                        </div>
-                        ${upcoming.map(r => this.createReminderItem(r, false)).join('')}
-                    </div>
-                `;
-            }
-
-            container.innerHTML = html;
-        } catch (e) {
-            container.innerHTML = '<div class="empty-state">Unable to load reminders</div>';
-        }
+    loadUpcomingReminders() {
+        if (this.currentSection === 'dashboard') return this.renderHome();
     }
 
-    createReminderItem(reminder, isOverdue) {
-        const date = new Date(reminder.reminder_date);
-        const timeStr = date.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
-        const dateStr = date.toLocaleDateString();
-        const iconName = isOverdue ? 'alert-circle' : 'clock';
-        const iconColor = isOverdue ? '#ef4444' : '#f59e0b';
-
-        return `
-            <div class="reminder-item ${isOverdue ? 'overdue' : ''}" onclick="app.showSection('reminders'); app.viewRecord(${reminder.id});">
-                <div class="reminder-item-icon" style="color: ${iconColor};">
-                    <i data-lucide="${iconName}" width="20" height="20"></i>
-                </div>
-                <div class="reminder-item-content">
-                    <div class="reminder-item-title">${reminder.title || 'Reminder'}</div>
-                    <div class="reminder-item-meta">${dateStr} at ${timeStr}</div>
-                    ${reminder.description ? `<div class="reminder-item-desc">${reminder.description}</div>` : ''}
-                </div>
-            </div>
-        `;
-    }
 
     showLoadingScreen() {
         this.setLoadingVisible(true);
@@ -307,7 +662,7 @@ class DataManager {
             const appContainer = document.getElementById('appContainer');
             this.setLoadingVisible(false);
             if (appContainer) {
-                console.log('✅ Loading screen hidden successfully');
+                log('✅ Loading screen hidden successfully');
             } else {
                 console.warn('⚠️ Loading screen or app container not found');
                 // Fallback: ensure content is visible
@@ -326,7 +681,7 @@ class DataManager {
     initializeTables() {
         return {
             personal_info: {
-                name: "Personal Information",
+                name: "Profile",
                 icon: "👤",
                 fields: [
                     { name: 'name', label: 'Full Name', type: 'text', required: true },
@@ -345,7 +700,7 @@ class DataManager {
                 ]
             },
             family_members: {
-                name: "Family Members",
+                name: "Family",
                 icon: "👨‍👩‍👧‍👦",
                 fields: [
                     { name: 'name', label: 'Full Name', type: 'text', required: true },
@@ -356,13 +711,13 @@ class DataManager {
                     { name: 'email', label: 'Email', type: 'email' },
                     { name: 'occupation', label: 'Occupation', type: 'text' },
                     { name: 'address', label: 'Address', type: 'textarea' },
-                    { name: 'father_id', label: 'Father (Select from family)', type: 'number' },
-                    { name: 'mother_id', label: 'Mother (Select from family)', type: 'number' },
+                    { name: 'father_id', label: 'Father', type: 'family_member_select' },
+                    { name: 'mother_id', label: 'Mother', type: 'family_member_select' },
                     { name: 'is_alive', label: 'Is Alive', type: 'select', options: ['Yes', 'No'] }
                 ]
             },
             shareholdings: {
-                name: "Share holdings",
+                name: "Shareholdings",
                 icon: "📈",
                 fields: [
                     { name: 'family_member_id', label: 'Linked Person', type: 'family_member_select' },
@@ -405,7 +760,7 @@ class DataManager {
                     { name: 'loan_start_date', label: 'Loan Start Date', type: 'date' },
                     { name: 'loan_end_date', label: 'Loan End Date', type: 'date' },
                     { name: 'loan_status', label: 'Loan Status', type: 'select', options: ['Active', 'Closed', 'Overdue'] },
-                    { name: 'income_from_property', label: 'Income from Property', type: 'select', options: ['Yes', 'No'] },
+                    { name: 'income_from_property', label: 'Rental income', type: 'number', step: '0.01' },
                     { name: 'tenant_name', label: 'Tenant Name', type: 'text' },
                     { name: 'rent_agreement_start_date', label: 'Rent Agreement Start Date', type: 'date' },
                     { name: 'rent_agreement_end_date', label: 'Rent Agreement End Date', type: 'date' },
@@ -445,7 +800,7 @@ class DataManager {
                 ]
             },
             banking_details: {
-                name: "Banking Details",
+                name: "Banks",
                 icon: "🏦",
                 fields: [
                     { name: 'family_member_id', label: 'Linked Person', type: 'family_member_select' },
@@ -455,7 +810,7 @@ class DataManager {
                     { name: 'account_type', label: 'Account Type', type: 'select', options: ['Savings', 'Current', 'Fixed Deposit', 'Recurring Deposit'] },
                     { name: 'account_number', label: 'Account Number', type: 'text' },
                     { name: 'ifsc_code', label: 'IFSC Code', type: 'text' },
-                    { name: 'user_id', label: 'User ID', type: 'text' },
+                    { name: 'user_id_bank', label: 'Login ID', type: 'text' },
                     { name: 'password', label: 'Password', type: 'password' },
                     { name: 'branch', label: 'Branch', type: 'text' },
                     { name: 'branch_code', label: 'Branch Code', type: 'text' },
@@ -467,12 +822,12 @@ class DataManager {
                 ]
             },
             stocks: {
-                name: "Stocks & Investments",
+                name: "Stocks",
                 icon: "📊",
                 fields: [
                     { name: 'family_member_id', label: 'Linked Person', type: 'family_member_select' },
                     { name: 'name', label: 'Stock Name', type: 'text', required: true },
-                    { name: 'stock_name', label: 'Symbol (NSE)', type: 'text', placeholder: 'e.g. UJJIVANSFB, LTF' },
+                    { name: 'stock_name', label: 'Symbol', type: 'text', placeholder: 'RELIANCE' },
                     { name: 'quantity', label: '# Shares', type: 'number', step: '1' },
                     { name: 'at_price', label: 'Hold Price (Avg Buy)', type: 'number', step: '0.01' },
                     { name: 'value', label: 'Manual Price (fallback)', type: 'number', step: '0.01' },
@@ -483,7 +838,7 @@ class DataManager {
                 ]
             },
             policies: {
-                name: "Insurance Policies",
+                name: "Insurance",
                 icon: "🛡️",
                 fields: [
                     { name: 'family_member_id', label: 'Linked Person', type: 'family_member_select' },
@@ -545,43 +900,16 @@ class DataManager {
             },
 
             income_sheet: {
-                name: "Income Sheet",
+                name: "Cashflow",
                 icon: "📊",
                 fields: [
                     { name: 'family_member_id', label: 'Linked Person', type: 'family_member_select' },
                     { name: 'entry_date', label: 'Date', type: 'date', required: true },
                     { name: 'narration', label: 'Narration', type: 'text', required: true },
                     { name: 'amount', label: 'Amount', type: 'number', step: '0.01', required: true },
-                    { name: 'transaction_type', label: 'Credit/Debit', type: 'select', options: ['Credit', 'Debit'], required: true },
-                    { name: 'category', label: 'Category', type: 'select', options: ['Salary', 'Business Income', 'Rental Income', 'Investment Returns', 'Commission', 'Other Income', 'Housing', 'Food', 'Transportation', 'Utilities', 'Healthcare', 'Education', 'Entertainment', 'Shopping', 'Personal Care', 'Insurance', 'Loan EMI', 'Taxes', 'Savings', 'Other Expense'] },
+                    { name: 'transaction_type', label: 'In / out', type: 'select', options: [{ value: 'Credit', label: 'In' }, { value: 'Debit', label: 'Out' }], required: true },
+                    { name: 'category', label: 'Category', type: 'select', options: Object.values(CASH_GROUPS).flatMap(([group, cats]) => cats.map(c => ({ value: c, label: c, group }))) },
                     { name: 'notes', label: 'Notes', type: 'textarea' }
-                ]
-            },
-
-            business_info: {
-                name: "Business Information",
-                icon: "💼",
-                fields: [
-                    { name: 'family_member_id', label: 'Linked Person', type: 'family_member_select' },
-                    { name: 'business_name', label: 'Business Name', type: 'text', required: true },
-                    { name: 'business_type', label: 'Business Type', type: 'select', options: ['Sole Proprietorship', 'Partnership', 'LLP', 'Private Limited', 'Public Limited', 'Other'] },
-                    { name: 'registration_number', label: 'Registration Number', type: 'text' },
-                    { name: 'gst_number', label: 'GST Number', type: 'text' },
-                    { name: 'pan_number', label: 'PAN Number', type: 'text' },
-                    { name: 'owner_name', label: 'Owner Name', type: 'text' },
-                    { name: 'business_address', label: 'Business Address', type: 'textarea' },
-                    { name: 'contact_number', label: 'Contact Number', type: 'tel' },
-                    { name: 'email', label: 'Email', type: 'email' },
-                    { name: 'website', label: 'Website', type: 'url' },
-                    { name: 'established_date', label: 'Established Date', type: 'date' },
-                    { name: 'industry', label: 'Industry', type: 'text' },
-                    { name: 'annual_revenue', label: 'Annual Revenue', type: 'number', step: '0.01' },
-                    { name: 'employee_count', label: 'Employee Count', type: 'number' },
-                    { name: 'bank_account', label: 'Bank Account', type: 'text' },
-                    { name: 'ifsc_code', label: 'IFSC Code', type: 'text' },
-                    { name: 'license_numbers', label: 'License Numbers', type: 'textarea' },
-                    { name: 'tax_registration_details', label: 'Tax Registration Details', type: 'textarea' },
-                    { name: 'business_description', label: 'Business Description', type: 'textarea' }
                 ]
             },
 
@@ -593,11 +921,11 @@ class DataManager {
                     { name: 'description', label: 'Description', type: 'textarea' },
                     { name: 'reminder_date', label: 'Reminder Date & Time', type: 'datetime-local' },
                     { name: 'reminder_type', label: 'Reminder Type', type: 'select', options: ['General', 'Payment', 'Renewal', 'Meeting', 'Important'] },
-                    { name: 'priority', label: 'Priority', type: 'select', options: ['Low', 'Medium', 'High', 'Urgent'] },
+                    // Values must match the DB CHECK constraint (lowercase low/medium/high).
+                    { name: 'priority', label: 'Priority', type: 'select', options: [{ value: 'low', label: 'Low' }, { value: 'medium', label: 'Medium' }, { value: 'high', label: 'High' }] },
                     { name: 'status', label: 'Status', type: 'select', options: ['Pending', 'Completed', 'Cancelled'] },
-                    { name: 'related_table', label: 'Related Table', type: 'select', options: ['', 'properties', 'assets', 'banking_details', 'policies', 'stocks', 'business_info'] },
+                    { name: 'related_table', label: 'Related Table', type: 'select', options: ['', 'properties', 'assets', 'banking_details', 'policies', 'stocks'] },
                     { name: 'related_record_id', label: 'Related Record ID', type: 'number' },
-                    { name: 'notification_sent', label: 'Notification Sent', type: 'select', options: ['No', 'Yes'] },
                     { name: 'repeat_type', label: 'Repeat Type', type: 'select', options: ['None', 'Daily', 'Weekly', 'Monthly', 'Yearly'] },
                     { name: 'repeat_interval', label: 'Repeat Interval', type: 'number' },
                     { name: 'files', label: 'Attachments', type: 'file', multiple: true, accept: 'image/*,.pdf,.doc,.docx,.xls,.xlsx,.txt' }
@@ -638,14 +966,13 @@ class DataManager {
             policies: [],
             loans: [],
             income_sheet: [],
-            business_info: [],
             reminders: [],
             cards: []
         };
     }
 
     initializeEventListeners() {
-        console.log('🔧 Setting up event listeners...');
+        log('🔧 Setting up event listeners...');
 
         // Navigation
         document.querySelectorAll('.nav-link').forEach(link => {
@@ -745,10 +1072,10 @@ class DataManager {
         if (recordForm) {
             recordForm.addEventListener('submit', (e) => {
                 e.preventDefault();
-                console.log('📋 Form submit event triggered');
+                log('📋 Form submit event triggered');
                 this.saveRecord();
             });
-            console.log('✓ Form submit event listener added');
+            log('✓ Form submit event listener added');
         }
 
         // Also add onclick to save button as backup
@@ -756,10 +1083,10 @@ class DataManager {
         if (saveBtn) {
             saveBtn.onclick = (e) => {
                 e.preventDefault();
-                console.log('💾 Save button clicked');
+                log('💾 Save button clicked');
                 this.saveRecord();
             };
-            console.log('✓ Save button onclick handler added');
+            log('✓ Save button onclick handler added');
         }
 
         // File upload
@@ -774,32 +1101,14 @@ class DataManager {
             this.goToPage(totalPages);
         });
 
-        // Confirm modal buttons
-        this.setupEventListener('confirmOk', 'click', () => {
-            console.log('👆 Confirm OK button clicked');
-            if (this.confirmCallback) {
-                this.confirmCallback();
-                this.closeConfirmModal();
-            } else {
-                console.warn('⚠️ No confirm callback set');
-            }
-        });
-        this.setupEventListener('confirmCancel', 'click', () => {
-            console.log('👆 Confirm Cancel button clicked');
-            this.closeConfirmModal();
-        });
 
-        console.log('✅ Event listeners setup complete');
+        log('✅ Event listeners setup complete');
     }
 
     setupEventListener(elementId, event, handler) {
         const element = document.getElementById(elementId);
-        if (element) {
-            element.addEventListener(event, handler);
-            console.log(` Event listener set up for ${elementId}:${event}`);
-        } else {
-            console.warn(` Element not found: ${elementId}`);
-        }
+        if (element) element.addEventListener(event, handler);
+        else log(`Element not found: ${elementId}`);
     }
 
     handleQuickAction(action) {
@@ -854,11 +1163,11 @@ class DataManager {
         const fileInput = document.getElementById('fileInput');
 
         if (!dropZone || !fileInput) {
-            console.warn(' File upload elements not found');
+            log('File upload elements not found');
             return;
         }
 
-        console.log('');
+        log('');
 
         // Remove existing listeners to prevent duplicates
         const newDropZone = dropZone.cloneNode(true);
@@ -869,7 +1178,7 @@ class DataManager {
 
         // Add fresh event listeners
         newDropZone.addEventListener('click', () => {
-            console.log(' Drop zone clicked, opening file dialog...');
+            log(' Drop zone clicked, opening file dialog...');
             newFileInput.click();
         });
 
@@ -885,24 +1194,24 @@ class DataManager {
         newDropZone.addEventListener('drop', (e) => {
             e.preventDefault();
             newDropZone.classList.remove('drag-over');
-            console.log(' Files dropped:', e.dataTransfer.files.length);
+            log(' Files dropped:', e.dataTransfer.files.length);
             this.handleFileUploadFixed(e.dataTransfer.files);
         });
 
         newFileInput.addEventListener('change', (e) => {
-            console.log(' Files selected:', e.target.files.length);
+            log(' Files selected:', e.target.files.length);
             this.handleFileUploadFixed(e.target.files);
             // Reset file input value
             e.target.value = '';
         });
 
         this.fileUploadInitialized = true;
-        console.log('');
+        log('');
     }
 
     // COMPLETELY FIXED: File Upload Handler with Immediate Preview Ready (from previous solution)
     handleFileUploadFixed(files) {
-        console.log(' Processing file upload:', files.length, 'files');
+        log(' Processing file upload:', files.length, 'files');
 
         const uploadedFilesDiv = document.getElementById('uploadedFiles');
         const filesListDiv = document.getElementById('filesList');
@@ -960,7 +1269,7 @@ class DataManager {
     // FIXED: Immediate File Processing for Preview (from previous solution)
     async processFileForStorageImmediate(file, fileObj) {
         return new Promise((resolve, reject) => {
-            console.log(' Processing file for immediate preview:', file.name);
+            log(' Processing file for immediate preview:', file.name);
 
             let readersCompleted = 0;
             const totalReaders = file.type.startsWith('image/') ? 2 : 1; // Images need both dataUrl and ArrayBuffer
@@ -969,7 +1278,7 @@ class DataManager {
                 readersCompleted++;
                 if (readersCompleted === totalReaders) {
                     fileObj.isReady = true;
-                    console.log(' File completely processed:', file.name);
+                    log(' File completely processed:', file.name);
                     resolve(fileObj);
                 }
             };
@@ -980,7 +1289,7 @@ class DataManager {
                 readerDataUrl.onload = (e) => {
                     fileObj.dataUrl = e.target.result;
                     fileObj.previewReady = true; // FIXED: Mark preview as ready immediately
-                    console.log(' Image preview ready IMMEDIATELY:', file.name);
+                    log(' Image preview ready IMMEDIATELY:', file.name);
                     checkCompletion();
                 };
                 readerDataUrl.onerror = (e) => {
@@ -994,7 +1303,7 @@ class DataManager {
             const readerArrayBuffer = new FileReader();
             readerArrayBuffer.onload = (e) => {
                 fileObj.arrayBuffer = e.target.result;
-                console.log(' File data ready for download:', file.name);
+                log(' File data ready for download:', file.name);
                 checkCompletion();
             };
 
@@ -1030,7 +1339,7 @@ class DataManager {
             return false;
         }
 
-        console.log(' File validation passed:', file.name, `(${this.formatFileSize(file.size)})`);
+        log(' File validation passed:', file.name, `(${this.formatFileSize(file.size)})`);
         return true;
     }
 
@@ -1065,7 +1374,7 @@ class DataManager {
 
     // COMPLETELY FIXED: Immediate Image Preview (No More "Not Ready" Messages) (from previous solution)
     previewImageImmediately(fileId) {
-        console.log('🖼️ Previewing image immediately:', fileId);
+        log('🖼️ Previewing image immediately:', fileId);
 
         const file = this.uploadedFiles.find(f => f.id === fileId);
         if (!file) {
@@ -1080,7 +1389,7 @@ class DataManager {
 
         // FIXED: Check if preview is ready, if not, retry briefly
         if (!file.dataUrl) {
-            console.log('⏳ Preview data not ready yet, waiting briefly...');
+            log('⏳ Preview data not ready yet, waiting briefly...');
 
             // Show loading message
             this.showToast('Loading image preview...', 'info');
@@ -1103,7 +1412,7 @@ class DataManager {
 
     // NEW: Force create preview if not ready (from previous solution)
     forceCreatePreview(fileObj) {
-        console.log('🔄 Force creating preview for:', fileObj.name);
+        log('🔄 Force creating preview for:', fileObj.name);
 
         if (!fileObj.originalFile) {
             this.showToast('Cannot preview: original file data lost', 'error');
@@ -1114,7 +1423,7 @@ class DataManager {
         reader.onload = (e) => {
             fileObj.dataUrl = e.target.result;
             fileObj.previewReady = true;
-            console.log('✅ Force preview creation successful');
+            log('✅ Force preview creation successful');
             this.openImagePreviewModal(fileObj);
         };
         reader.onerror = () => {
@@ -1125,7 +1434,7 @@ class DataManager {
 
     // NEW: Separate method to open preview modal (from previous solution)
     openImagePreviewModal(file) {
-        console.log('📷 Opening image preview modal for:', file.name);
+        log('📷 Opening image preview modal for:', file.name);
 
         // Create and show preview modal
         const modal = document.createElement('div');
@@ -1157,12 +1466,12 @@ class DataManager {
         `;
 
         document.body.appendChild(modal);
-        console.log('✅ Image preview modal opened successfully');
+        log('✅ Image preview modal opened successfully');
     }
 
     // FIXED: File Download (from previous solution)
     downloadFileFixed(fileId) {
-        console.log('⬇️ Downloading file:', fileId);
+        log('⬇️ Downloading file:', fileId);
 
         const file = this.uploadedFiles.find(f => f.id === fileId);
         if (!file) {
@@ -1178,11 +1487,11 @@ class DataManager {
         }
 
         try {
-            console.log('🔄 Creating blob for download:', file.name, file.type);
+            log('🔄 Creating blob for download:', file.name, file.type);
 
             // Create blob with correct MIME type
             const blob = new Blob([file.arrayBuffer], { type: file.type });
-            console.log('✅ Blob created:', blob.size, 'bytes, type:', blob.type);
+            log('✅ Blob created:', blob.size, 'bytes, type:', blob.type);
 
             // Create download URL
             const url = URL.createObjectURL(blob);
@@ -1201,7 +1510,7 @@ class DataManager {
             // Clean up URL
             setTimeout(() => URL.revokeObjectURL(url), 1000);
 
-            console.log('✅ File download initiated:', file.name);
+            log('✅ File download initiated:', file.name);
             this.showToast(`Downloaded: ${file.name}`, 'success');
 
         } catch (error) {
@@ -1212,7 +1521,7 @@ class DataManager {
 
     // FIXED: File Removal (from previous solution)
     removeFileFixed(fileId) {
-        console.log('🗑️ Removing file:', fileId);
+        log('🗑️ Removing file:', fileId);
 
         // Find and remove file from array
         const fileIndex = this.uploadedFiles.findIndex(f => f.id === fileId);
@@ -1239,7 +1548,7 @@ class DataManager {
         // Ensure upload area remains visible and functional
         this.ensureUploadAreaVisibility();
 
-        console.log('✅ File removed:', fileName);
+        log('✅ File removed:', fileName);
         this.showToast(`Removed: ${fileName}`, 'info');
     }
 
@@ -1263,7 +1572,7 @@ class DataManager {
 
     // FIXED: Preview File from Files Table (from previous solution)
     previewFileFromTable(fileId) {
-        console.log('🖼️ Previewing file from table:', fileId);
+        log('🖼️ Previewing file from table:', fileId);
 
         const filesData = this.getTableData('files');
         const file = filesData.find(f => f.id == fileId);
@@ -1290,7 +1599,7 @@ class DataManager {
                 </div>
                 <div class="modal-body">
                     <div class="image-preview">
-                        <img src="${file.file_path}" alt="${file.file_name}" style="max-width: 100%; max-height: 70vh; object-fit: contain; border-radius: 8px;" onload="console.log('✅ Image loaded successfully')" onerror="console.error('❌ Image failed to load');">
+                        <img src="${file.file_path}" alt="${file.file_name}" style="max-width: 100%; max-height: 70vh; object-fit: contain; border-radius: 8px;" onload="log('✅ Image loaded successfully')" onerror="console.error('❌ Image failed to load');">
                     </div>
                     <div class="file-info-preview">
                         <h4>📄 File Information</h4>
@@ -1308,12 +1617,12 @@ class DataManager {
         `;
 
         document.body.appendChild(modal);
-        console.log('✅ File preview modal opened from table');
+        log('✅ File preview modal opened from table');
     }
 
     // FIXED: Download File from Entity Table - Updated for new storage
     async downloadFileFromTable(table, recordId, fileId) {
-        console.log('📁 Downloading file from entity:', table, recordId, fileId);
+        log('📁 Downloading file from entity:', table, recordId, fileId);
 
         try {
             // Fetch file from new API endpoint
@@ -1357,25 +1666,15 @@ class DataManager {
 
     // FIXED: Delete file from Entity Table - Updated for new storage
     async deleteFileFromTable(table, recordId, fileId) {
-        this.showConfirmModal(
-            'Delete File',
-            'Are you sure you want to delete this file? This action cannot be undone.',
-            async () => {
-                try {
-                    // Delete from new API endpoint
-                    await this.apiRequest(`/files/${table}/${recordId}/${fileId}`, 'DELETE');
-
-                    this.showToast('File deleted successfully', 'success');
-                    // Refresh the file list modal if open
-                    if (this.currentTable && this.currentRecordId) {
-                        this.viewFilesForRecord(this.currentTable, this.currentRecordId);
-                    }
-                } catch (error) {
-                    console.error('Delete file error:', error);
-                    this.showToast('Failed to delete file: ' + error.message, 'error');
-                }
+        this.showConfirmModal('Delete file?', "This can't be undone.", async () => {
+            try {
+                await this.apiRequest(`/files/${table}/${recordId}/${fileId}`, 'DELETE');
+                this.showToast('File deleted', 'success');
+                this.loadRecordFiles(table, recordId);
+            } catch (error) {
+                console.error('Error deleting file:', error);
             }
-        );
+        });
     }
 
     // Helper Methods (from previous solution)
@@ -1418,12 +1717,7 @@ class DataManager {
     }
 
     loadTheme() {
-        const savedTheme = localStorage.getItem('theme') || 'light';
-        document.documentElement.setAttribute('data-color-scheme', savedTheme);
-        const themeIcon = document.querySelector('.theme-icon');
-        if (themeIcon) {
-            themeIcon.textContent = savedTheme === 'dark' ? '☀️' : '🌙';
-        }
+        window.applyTheme?.();
     }
 
     toggleTheme() {
@@ -1450,62 +1744,53 @@ class DataManager {
     }
 
     showSection(sectionName, options = {}) {
-        console.log('📌 Showing section:', sectionName, options);
+        if (options.memberFilter) this._pendingMemberFilter = options.memberFilter;
         this.currentSection = sectionName;
-        
-        // Store pending member filter if provided
-        if (options.memberFilter) {
-            this._pendingMemberFilter = options.memberFilter;
-            console.log('🔍 Pending member filter set:', options.memberFilter);
+        const isTable = !!this.tables[sectionName];
+        const app = document.getElementById('appContainer');
+        if (app) {
+            app.dataset.section = sectionName;
+            app.dataset.view = sectionName === 'dashboard' ? 'dashboard' : sectionName === 'family-tree' ? 'tree' : 'table';
         }
-
-        // Update navigation active state
         document.querySelectorAll('.nav-link').forEach(link => {
-            link.classList.remove('active');
+            const on = link.dataset.section === sectionName || link.dataset.also === sectionName;
+            link.classList.toggle('active', on);
+            if (on) link.setAttribute('aria-current', 'page'); else link.removeAttribute('aria-current');
         });
+        document.querySelectorAll('[data-family-view]').forEach(b => b.setAttribute('aria-pressed', String(b.dataset.familyView === sectionName)));
+        const family = sectionName === 'family-tree' || sectionName === 'family_members';
+        this.setPageMeta(sectionName === 'dashboard' ? 'Home' : family ? 'Family' : (this.tables[sectionName]?.name || ''));
+        const hash = `#/${sectionName}${options.openId ? `/${options.openId}` : ''}`;
+        if (!options.fromRoute && location.hash !== hash) history.pushState(null, '', hash);
 
-        const activeLink = document.querySelector(`[data-section="${sectionName}"]`);
-        if (activeLink) {
-            activeLink.classList.add('active');
-        }
-
-        // Update page title
-        const pageTitle = document.getElementById('pageTitle');
-
-        // Hide all sections
-        document.querySelectorAll('.section-content').forEach(section => {
-            section.classList.remove('active');
-        });
+        const search = document.getElementById('tableSearch');
+        if (search) search.value = '';
+        this.searchTerm = '';
+        if (sectionName === 'income_sheet') Object.assign(this.cashState(), NO_CASH_FILTER, { chosen: false, want: options.cashWho || null, more: {} });
+        document.querySelector('.column-filter-dropdown')?.remove();
+        document.querySelectorAll('.section-content').forEach(s => s.classList.remove('active'));
+        document.getElementById('sidebar')?.classList.remove('open');
+        document.querySelector('.main-content')?.scrollTo(0, 0);
 
         if (sectionName === 'dashboard') {
-            const dashboard = document.getElementById('dashboard');
-            if (dashboard) {
-                dashboard.classList.add('active');
-                if (pageTitle) pageTitle.textContent = 'Main Dashboard';
-                if (window.dashboardAuth?.token) {
-                    this.updateDashboardStats();
-                    this.updateWelcomeStats();
-                    this.loadUpcomingReminders();
-                    this.fetchActivityLogs();
-                }
-            }
-        } else if (sectionName === 'family-tree') {
-            this.showFamilyTreeSection();
-        } else if (this.tables[sectionName]) {
+            document.getElementById('dashboard')?.classList.add('active');
+            if (!window.dashboardAuth?.token) return Promise.resolve();
+            this.updateDashboardStats();
+            return this.renderHome();
+        }
+        if (sectionName === 'family-tree') {
+            this.currentTable = 'family_members';
+            document.getElementById('familyTreeSection')?.classList.add('active');
+            return this.renderFamilyTree();
+        }
+        if (isTable) {
             this.currentTable = sectionName;
-            const tableSection = document.getElementById('tableSection');
-            if (tableSection) {
-                tableSection.classList.add('active');
-                if (pageTitle) pageTitle.textContent = this.tables[sectionName].name;
-                this.loadTable(sectionName);
-            }
+            document.getElementById('tableSection')?.classList.add('active');
+            return this.loadTable(sectionName).then(() => {
+                if (options.openId && this.currentSection === sectionName) this.viewRecord(options.openId, sectionName);
+            });
         }
-
-        // Close mobile menu
-        const sidebar = document.getElementById('sidebar');
-        if (sidebar && sidebar.classList.contains('open')) {
-            sidebar.classList.remove('open');
-        }
+        return Promise.resolve();
     }
 
     // NEW: Update Welcome Stats with Animation
@@ -1568,79 +1853,75 @@ class DataManager {
     }
 
     async loadTable(tableName) {
-        console.log('📊 Loading table from PostgreSQL:', tableName);
-
         const table = this.tables[tableName];
-        if (!table) {
-            console.error(`❌ Table ${tableName} not found in tables config`);
-            this.showToast(`Table ${tableName} not found`, 'error');
-            return;
+        if (!table) return;
+        // Only the latest call may paint: a slow response for a table the user left must not cover the current one.
+        const reqId = this._tableReq = (this._tableReq || 0) + 1;
+        const stale = () => reqId !== this._tableReq || this.currentTable !== tableName;
+        const visible = () => this.currentSection === tableName;
+
+        // Saving a cashflow entry reloads its own page: keep it on screen, so the place in the list isn't lost.
+        const section = document.getElementById('tableSection');
+        const keep = tableName === 'income_sheet' && !!section?.hasAttribute('data-cf') && !!section.querySelector('.cf');
+        if (!keep) {
+            this.clearTableChart();
+            ['data-sh-view', 'data-pf-view', 'data-cf'].forEach(a => section?.removeAttribute(a));
+            if (tableName === 'income_sheet') section?.setAttribute('data-cf', '');
         }
+        this.activeFilters = {};
+        this._loadError = false;
+        this._dataTable = null;
+        this._originalTableData = [];
+        this.filteredData = [];
+        if (this.sortState?.table !== tableName) this.sortState = this.defaultSort(tableName);
+        this._cols = this.listColumns(tableName);
+        this._animateRows = true;
+        this.createTableHeaders(table, tableName);
+        const caption = document.getElementById('tableCaption');
+        if (caption) caption.textContent = table.name;
+        if (!keep) { this.toggleEmptyState(false); this.showSkeleton(); }
 
         try {
-            // Fetch data from PostgreSQL API
-            const data = await this.getTableData(tableName);
-
-            this.filteredData = Array.isArray(data) ? [...data] : [];
-            this._originalTableData = [...this.filteredData]; // Store original for filter reset
-            this.currentPage = 1;
-            
-            // Apply pending member filter if set
+            // Cashflow also needs the saved bank accounts and cards, to list them under whoever holds them.
+            const [data, members, saved] = await Promise.all([this.getTableData(tableName), this.getTableData('family_members'),
+                tableName === 'income_sheet' ? Promise.all([this.getTableData('banking_details'), this.getTableData('cards')]) : null]);
+            if (stale()) return;
+            this._familyMembers = members;
+            if (saved) this._cashSaved = { banks: saved[0] || [], cards: saved[1] || [] };
+            this._dataTable = tableName;
+            this._originalTableData = Array.isArray(data) ? [...data] : [];
+            if (visible()) this.setPageMeta(table.name, this._originalTableData.length);
             if (this._pendingMemberFilter) {
-                console.log('🔍 Applying member filter:', this._pendingMemberFilter);
-                const normalizedFilter = this._pendingMemberFilter.toLowerCase().trim();
-                this.filteredData = this.filteredData.filter(record => {
-                    // Check family_member_id or any name-related fields
-                    if (record.family_member_id) {
-                        // Try to match by family member name (we'll check this below)
-                    }
-                    // Check all string fields for the name
-                    return Object.values(record).some(value => {
-                        if (typeof value === 'string') {
-                            return value.toLowerCase().includes(normalizedFilter);
-                        }
-                        return false;
-                    });
-                });
-                // Clear the pending filter after applying
+                // Arriving from a family member: pre-fill the search so the filter is visible and clearable.
+                this.searchTerm = this._pendingMemberFilter.toLowerCase().trim();
+                const input = document.getElementById('tableSearch');
+                if (input) input.value = this._pendingMemberFilter;
                 this._pendingMemberFilter = null;
-                console.log(`✅ Filtered to ${this.filteredData.length} records for member`);
             }
-
-            // Update table header
-            const tableTitle = document.getElementById('tableTitle');
-            const tableDescription = document.getElementById('tableDescription');
-            if (tableTitle) tableTitle.textContent = table.name;
-            if (tableDescription) tableDescription.textContent = `Manage your ${table.name.toLowerCase()}`;
-
-            // Create table headers
-            this.createTableHeaders(table, tableName);
-
-            // Stocks: fetch live prices before rendering so computed cells have data
             if (tableName === 'stocks') {
-                await this.loadStockQuotes(this.filteredData);
+                this.stockQuotes = {};
+                await this.applyAllFilters();
+                if (stale()) return;
+                this.renderStocksSummary(this._originalTableData, { updating: true });
+                await this.loadStockQuotes(this._originalTableData);
+                if (stale()) return;
+                await this.applyAllFilters();
+                if (stale()) return;
+                this.renderStocksSummary(this._originalTableData);
+                return;
             }
-
-            // Load table data
-            await this.renderTableData();
-
-            // Show/hide empty state
-            this.toggleEmptyState(this.filteredData.length === 0);
-
-            // Render special visualizations for specific tables
-            if (tableName === 'shareholdings') {
-                this.renderShareholdingsChart(this.filteredData);
-            } else if (tableName === 'stocks') {
-                this.renderStocksSummary(this.filteredData);
-            } else {
-                this.clearTableChart();
-            }
-
-            console.log(`✅ Loaded ${this.filteredData.length} records from ${tableName}`);
+            if (tableName === 'income_sheet') this.cashTakeWant();
+            await this.applyAllFilters();
+            if (stale()) return;
+            if (tableName === 'income_sheet') this.renderCashflow(); else this.renderTableSummary(tableName, this._originalTableData);
+            if (tableName === 'shareholdings') this.renderCompanyCards(this.filteredData);
         } catch (error) {
-            console.error(`❌ Error loading table ${tableName}:`, error);
-            this.showToast(`Failed to load ${table?.name || tableName}`, 'error');
+            if (stale()) return;
+            console.error(`Error loading ${tableName}:`, error);
+            this._loadError = true;
             this.filteredData = [];
+            const tbody = document.getElementById('tableBody');
+            if (tbody) tbody.innerHTML = '';
             this.toggleEmptyState(true);
         }
     }
@@ -1657,177 +1938,63 @@ class DataManager {
     createTableHeaders(table, tableName) {
         const thead = document.getElementById('tableHead');
         if (!thead) return;
-
-        let headers = [];
-        let displayFields = [];
-
-        if (tableName === 'files') {
-            // FIXED: Specialized headers for Files & Documents
-            displayFields = [
-                { name: 'record_id', label: 'Record ID' },
-                { name: 'record_type', label: 'Record Type' },
-                { name: 'file_name', label: 'File Name' },
-                { name: 'file_size', label: 'File Size' },
-                { name: 'mime_type', label: 'File Type' }
-            ];
-            headers = ['ID', 'Record ID', 'Record Type', 'File Name', 'File Size', 'File Type', 'Actions'];
-        } else if (tableName === 'income_sheet') {
-            // Specialized headers for Income Sheet - no ID column, show all relevant fields
-            displayFields = [
-                { name: 'entry_date', label: 'Date', type: 'date' },
-                { name: 'narration', label: 'Narration' },
-                { name: 'transaction_type', label: 'Type' },
-                { name: 'amount', label: 'Amount', step: '0.01' },
-                { name: 'category', label: 'Category' }
-            ];
-            headers = ['Date', 'Narration', 'Type', 'Amount', 'Category', 'Files', 'Actions'];
-        } else if (tableName === 'cards') {
-            // Specialized headers for Cards - no ID column
-            displayFields = table.fields.slice(0); // Show all fields
-            headers = [...displayFields.map(f => f.label), 'Files', 'Actions'];
-        } else if (tableName === 'stocks') {
-            displayFields = table.fields.slice(0);
-            this.stockColumns = [
-                { label: 'Linked Person', key: 'person' },
-                { label: 'Symbol', key: 'symbol' },
-                { label: 'Stock Name', key: 'name' },
-                { label: 'Current Price', key: 'price' },
-                { label: 'Change', key: 'change' },
-                { label: '% Change', key: 'pct' },
-                { label: '# Shares', key: 'shares' },
-                { label: 'Current Value', key: 'cv' },
-                { label: 'Hold Price', key: 'hold' },
-                { label: 'Hold Value', key: 'hv' },
-                { label: 'P&L', key: 'pnl' },
-                { label: 'Files', key: null },
-                { label: 'Actions', key: null },
-            ];
-            headers = this.stockColumns.map(c => c.label);
-        } else {
-            displayFields = table.fields.slice(0); // Show all fields in table
-            headers = ['ID', ...displayFields.map(f => f.label), 'Files', 'Actions'];
-        }
-
-        // Store display fields for rendering and filtering
-        this.currentDisplayFields = displayFields;
-        this.currentTableHeaders = headers;
-
-        // Build header row with filter buttons
-        thead.innerHTML = `
-            <tr>
-                ${headers.map((header, index) => {
-            // Stocks: sortable headers (click to toggle asc/desc), no text filters
-            if (tableName === 'stocks') {
-                const col = (this.stockColumns || [])[index];
-                if (!col || !col.key) return `<th>${header}</th>`;
-                const st = this.stockSort || {};
-                const arrow = st.key === col.key ? (st.dir === 1 ? ' ▲' : ' ▼') : '';
-                return `<th class="sortable" onclick="app.sortStocks('${col.key}')" title="Sort by ${header}">${header}${arrow}</th>`;
-            }
-            // Don't add filter for Actions or Files column
-            if (header === 'Actions' || header === 'Files') {
-                return `<th>${header}</th>`;
-            }
-            // For ID column in non-income_sheet tables
-            if (header === 'ID' && tableName !== 'income_sheet') {
-                return `<th>${header}</th>`;
-            }
-            return `<th>
-                        <div class="th-content">
-                            <span>${header}</span>
-                            <button class="filter-btn" onclick="app.showColumnFilter(${index}, '${header}')" title="Filter ${header}">
-                                <svg width="12" height="12" viewBox="0 0 12 12" fill="none" xmlns="http://www.w3.org/2000/svg">
-                                    <path d="M1 3H11M3 3V9M9 3V9M1 9H11" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>
-                                </svg>
-                            </button>
-                        </div>
-                    </th>`;
-        }).join('')}
-            </tr>
-        `;
+        const cols = this._cols || this.listColumns(tableName);
+        const s = this.sortState || {};
+        thead.innerHTML = `<tr>${cols.map(c => {
+            const sorted = s.key === c.key && s.dir;
+            const aria = sorted ? ` aria-sort="${s.dir > 0 ? 'ascending' : 'descending'}"` : '';
+            const arrow = icon(sorted && s.dir < 0 ? 'arrow-down' : 'arrow-up', 'sort-arrow');
+            const on = !!this.activeFilters?.[c.f];
+            const filter = c.filterable
+                ? `<button type="button" class="filter-btn${on ? ' active' : ''}" data-filter="${c.f}" aria-label="Filter ${esc(c.label)}" aria-haspopup="dialog" aria-expanded="false" aria-pressed="${on}">${icon('list-filter')}</button>`
+                : '';
+            return `<th scope="col" class="${c.num ? 'num' : ''}" data-field="${c.key}" data-priority="${c.p}"${aria}><div class="th-content"><button type="button" class="th-sort" data-sort="${c.key}">${esc(c.label)}${arrow}</button>${filter}</div></th>`;
+        }).join('')}<th class="actions-cell"><span class="sr-only">Actions</span></th></tr>`;
+        window.refreshIcons?.();
     }
 
     // NEW: Show column filter dropdown
-    showColumnFilter(columnIndex, columnName) {
-        // Remove any existing filter dropdown
-        const existingDropdown = document.querySelector('.column-filter-dropdown');
-        if (existingDropdown) existingDropdown.remove();
-
-        // Get unique values for this column from the data
-        const field = this.currentDisplayFields?.[columnIndex - (this.currentTable === 'income_sheet' ? 0 : 1)];
-        if (!field) return;
-
-        const fieldName = field.name;
-        const uniqueValues = [...new Set(this.filteredData.map(row => row[fieldName]).filter(v => v !== null && v !== undefined))].sort();
-
-        // Create dropdown
+    showColumnFilter(fieldName) {
+        document.querySelector('.column-filter-dropdown')?.remove();
+        const col = (this._cols || []).find(c => c.f === fieldName);
+        if (!col) return;
+        const trigger = document.querySelector(`#tableHead [data-filter="${fieldName}"]`);
+        const show = (v) => col.fmt === 'person' ? this.personName(v) : capital(v);
+        const values = [...new Set(this.scopedRows().map(r => r[fieldName]).filter(v => !isBlank(v)).map(String))]
+            .sort((a, b) => show(a).localeCompare(show(b)));
+        const active = this.activeFilters?.[fieldName];
         const dropdown = document.createElement('div');
         dropdown.className = 'column-filter-dropdown';
+        dropdown.dataset.field = fieldName;
+        dropdown.setAttribute('role', 'dialog');
+        dropdown.setAttribute('aria-label', `Filter ${col.label}`);
         dropdown.innerHTML = `
-            <div class="filter-dropdown-header">
-                <span>Filter ${columnName}</span>
-                <button class="filter-close" onclick="this.closest('.column-filter-dropdown').remove()">×</button>
-            </div>
-            <div class="filter-search">
-                <input type="text" placeholder="Search..." id="filterSearch_${columnIndex}">
-            </div>
+            ${values.length > 8 ? '<div class="filter-search"><input type="text" placeholder="Search" aria-label="Search values"></div>' : ''}
             <div class="filter-options">
-                <label class="filter-option">
-                    <input type="checkbox" value="__ALL__" checked onchange="app.toggleAllFilterOptions(this, ${columnIndex})">
-                    <span>(Select All)</span>
-                </label>
-                ${uniqueValues.map(value => {
-            const displayValue = String(value || '').substring(0, 50);
-            const isChecked = !this.activeFilters?.[fieldName] || this.activeFilters[fieldName].includes(value);
-            return `
-                        <label class="filter-option">
-                            <input type="checkbox" value="${this.escapeHtml(String(value))}" ${isChecked ? 'checked' : ''} onchange="app.applyColumnFilter('${fieldName}')">
-                            <span>${this.escapeHtml(displayValue) || '(Empty)'}</span>
-                        </label>
-                    `;
-        }).join('')}
+                <label class="filter-option"><input type="checkbox" value="__ALL__" ${!active ? 'checked' : ''} onchange="app.toggleAllFilterOptions(this)"><span>All</span></label>
+                ${values.map(v => `<label class="filter-option"><input type="checkbox" value="${esc(v)}" ${!active || active.includes(v) ? 'checked' : ''} onchange="app.applyColumnFilter('${fieldName}')"><span>${esc(show(v))}</span></label>`).join('')}
             </div>
-            <div class="filter-actions">
-                <button class="btn btn-secondary btn-sm" onclick="app.clearColumnFilter('${fieldName}')">Clear</button>
-                <button class="btn btn-primary btn-sm" onclick="this.closest('.column-filter-dropdown').remove()">Apply</button>
-            </div>
-        `;
-
-        // Position dropdown below the header
-        const th = document.querySelectorAll('#tableHead th')[columnIndex];
+            <div class="filter-actions"><button type="button" class="btn btn-ghost btn-sm" onclick="app.clearColumnFilter('${fieldName}')">Clear</button></div>`;
+        const th = document.querySelector(`#tableHead th[data-field="${col.key}"]`);
         if (th) {
-            const rect = th.getBoundingClientRect();
-            dropdown.style.position = 'fixed';
-            dropdown.style.left = `${rect.left}px`;
-            dropdown.style.top = `${rect.bottom + 5}px`;
-            dropdown.style.zIndex = '1000';
+            const r = th.getBoundingClientRect();
+            dropdown.style.left = `${Math.max(8, Math.min(r.left, window.innerWidth - 248))}px`;
+            dropdown.style.top = `${r.bottom + 4}px`;
         }
-
         document.body.appendChild(dropdown);
-
-        // Add search functionality
-        const searchInput = document.getElementById(`filterSearch_${columnIndex}`);
-        if (searchInput) {
-            searchInput.addEventListener('input', (e) => {
-                const searchTerm = e.target.value.toLowerCase();
-                const options = dropdown.querySelectorAll('.filter-option:not(:first-child)');
-                options.forEach(option => {
-                    const text = option.querySelector('span').textContent.toLowerCase();
-                    option.style.display = text.includes(searchTerm) ? 'flex' : 'none';
-                });
-            });
-        }
-
-        // Close dropdown when clicking outside
+        trigger?.setAttribute('aria-expanded', 'true');
+        dropdown.querySelector('input')?.focus();
+        dropdown.querySelector('.filter-search input')?.addEventListener('input', (e) => {
+            const t = e.target.value.toLowerCase();
+            dropdown.querySelectorAll('.filter-option:not(:first-child)').forEach(o => { o.style.display = o.textContent.toLowerCase().includes(t) ? '' : 'none'; });
+        });
         setTimeout(() => {
-            const closeHandler = (e) => {
-                if (!dropdown.contains(e.target) && !e.target.closest('.filter-btn')) {
-                    dropdown.remove();
-                    document.removeEventListener('click', closeHandler);
-                }
+            const close = (e) => {
+                if (!dropdown.isConnected) { document.removeEventListener('click', close); return; }
+                if (!dropdown.contains(e.target) && !e.target.closest('.filter-btn')) { this.closeColumnFilter(false); document.removeEventListener('click', close); }
             };
-            document.addEventListener('click', closeHandler);
-        }, 100);
+            document.addEventListener('click', close);
+        }, 0);
     }
 
     // Helper: Escape HTML to prevent XSS
@@ -1838,300 +2005,122 @@ class DataManager {
     }
 
     // NEW: Toggle all filter options
-    toggleAllFilterOptions(selectAllCheckbox, columnIndex) {
-        const dropdown = selectAllCheckbox.closest('.column-filter-dropdown');
-        const checkboxes = dropdown.querySelectorAll('.filter-option input[type="checkbox"]:not([value="__ALL__"])');
-        checkboxes.forEach(cb => cb.checked = selectAllCheckbox.checked);
-        this.applyColumnFilterFromDropdown(dropdown);
+    toggleAllFilterOptions(cb) {
+        const d = cb.closest('.column-filter-dropdown');
+        d.querySelectorAll('.filter-option input:not([value="__ALL__"])').forEach(b => { b.checked = cb.checked; });
+        this.applyColumnFilterFromDropdown(d);
     }
 
     // NEW: Apply column filter from dropdown
     applyColumnFilterFromDropdown(dropdown) {
-        const checkedValues = [...dropdown.querySelectorAll('.filter-option input[type="checkbox"]:checked:not([value="__ALL__"])')].map(cb => cb.value);
-        const fieldName = dropdown.querySelector('.filter-actions button').getAttribute('onclick').match(/'([^']+)'/)[1];
-
-        if (!this.activeFilters) this.activeFilters = {};
-        if (checkedValues.length === 0) {
-            delete this.activeFilters[fieldName];
-        } else {
-            this.activeFilters[fieldName] = checkedValues;
-        }
+        if (!dropdown) return;
+        const boxes = [...dropdown.querySelectorAll('.filter-option input:not([value="__ALL__"])')];
+        const checked = boxes.filter(b => b.checked).map(b => b.value);
+        const fieldName = dropdown.dataset.field;
+        this.activeFilters = this.activeFilters || {};
+        if (checked.length === boxes.length) delete this.activeFilters[fieldName];
+        else this.activeFilters[fieldName] = checked;
+        const all = dropdown.querySelector('input[value="__ALL__"]');
+        if (all) all.checked = checked.length === boxes.length;
         this.applyAllFilters();
     }
 
     // NEW: Apply column filter
-    applyColumnFilter(fieldName) {
-        const dropdown = document.querySelector('.column-filter-dropdown');
-        this.applyColumnFilterFromDropdown(dropdown);
+    applyColumnFilter() {
+        this.applyColumnFilterFromDropdown(document.querySelector('.column-filter-dropdown'));
     }
 
     // NEW: Clear column filter
     clearColumnFilter(fieldName) {
         if (this.activeFilters) delete this.activeFilters[fieldName];
-        const dropdown = document.querySelector('.column-filter-dropdown');
-        if (dropdown) dropdown.remove();
+        this.closeColumnFilter(true);
         this.applyAllFilters();
-        this.showToast(`Cleared filter for ${fieldName}`, 'success');
     }
 
     // NEW: Apply all active filters
+    // Column filters + search + sort, all in memory over the loaded rows (no refetch).
+    // Column filters + search + sort, all in memory over the loaded rows (no refetch).
     async applyAllFilters() {
-        // Use original data as the base
-        const originalData = this._originalTableData || this.filteredData || [];
-
-        let filtered = [...originalData];
-
-        if (this.activeFilters && Object.keys(this.activeFilters).length > 0) {
-            Object.entries(this.activeFilters).forEach(([fieldName, allowedValues]) => {
-                filtered = filtered.filter(row => allowedValues.includes(String(row[fieldName] || '')));
+        let rows = [...this.scopedRows()];
+        for (const [f, allowed] of Object.entries(this.activeFilters || {})) {
+            rows = rows.filter(r => allowed.includes(String(r[f] ?? '')));
+        }
+        if (this.searchTerm) rows = rows.filter(r => this.searchText(r).includes(this.searchTerm));
+        const s = this.sortState;
+        if (s?.key) {
+            const col = (this._cols || []).find(c => c.key === s.key) || { key: s.key, f: s.key, fmt: 'text' };
+            rows.sort((a, b) => {
+                const va = this.sortValue(col, a), vb = this.sortValue(col, b);
+                if (va === null && vb === null) return 0;
+                if (va === null) return 1;   // blanks always last
+                if (vb === null) return -1;
+                return s.dir * (typeof va === 'string' || typeof vb === 'string' ? String(va).localeCompare(String(vb)) : va - vb);
             });
         }
-
-        this.filteredData = filtered;
+        this.filteredData = rows;
         this.currentPage = 1;
+        const count = document.getElementById('cfCount');
+        if (count) count.textContent = rows.length.toLocaleString('en-IN');
+        document.querySelectorAll('#tableHead .filter-btn').forEach(b => {
+            const on = !!this.activeFilters?.[b.dataset.filter];
+            b.classList.toggle('active', on);
+            b.setAttribute('aria-pressed', String(on));
+        });
+        const narrowed = this.searchTerm || Object.keys(this.activeFilters || {}).length;
+        this.announce(narrowed ? `${rows.length} result${rows.length === 1 ? '' : 's'}` : '');
         await this.renderTableData();
-        this.updatePagination();
+        if (this.currentTable === 'shareholdings') this.renderCompanyCards(this.filteredData);
+        if (this.currentTable === 'personal_info') this.renderProfiles(this.filteredData);
     }
 
     async renderTableData() {
         const tbody = document.getElementById('tableBody');
-        if (!tbody) return;
-
-        // Safety check for currentTable
-        if (!this.currentTable || !this.tables[this.currentTable]) {
-            console.warn('⚠️ No current table selected or table not found');
-            tbody.innerHTML = '<tr><td colspan="100" class="no-data">No table selected</td></tr>';
-            return;
-        }
-
-        // Stocks: show the whole portfolio on one page (no 10-per-page paging)
-        const perPage = this.currentTable === 'stocks' ? Math.max(this.filteredData.length, 1) : this.recordsPerPage;
-        const startIndex = (this.currentPage - 1) * perPage;
-        const endIndex = startIndex + perPage;
-        const pageData = this.filteredData.slice(startIndex, endIndex);
-
-        tbody.innerHTML = '';
-
-        if (pageData.length === 0) {
+        const name = this.currentTable;
+        if (!tbody || !name || !this.tables[name] || this._dataTable !== name) return;
+        const cols = this._cols || this.listColumns(name);
+        const perPage = name === 'stocks' ? Math.max(this.filteredData.length, 1) : this.recordsPerPage;
+        const start = (this.currentPage - 1) * perPage;
+        const pageData = this.filteredData.slice(start, start + perPage);
+        if (!pageData.length) {
+            tbody.innerHTML = '';
             this.toggleEmptyState(true);
+            this.updatePagination();
             return;
         }
-
         this.toggleEmptyState(false);
 
-        // Pre-fetch family members if needed for any table
-        let familyMembers = [];
-        const needsFamilyData = this.currentDisplayFields?.some(f => f.name === 'family_member_id');
-        if (needsFamilyData) {
-            try {
-                familyMembers = await this.getTableData('family_members') || [];
-            } catch (e) {
-                console.warn('Failed to load family members:', e);
+        const byMonth = name === 'income_sheet' && this.sortState?.key === 'entry_date';
+        let html = '', lastMonth = null, rowIndex = 0;
+        for (const row of pageData) {
+            if (byMonth) {
+                const d = parseDate(row.entry_date);
+                const m = d ? `${d.getFullYear()}-${d.getMonth()}` : '';
+                if (m !== lastMonth) { lastMonth = m; html += this.monthGroupRow(d, cols.length + 1); }
             }
+            const muted = (name === 'family_members' && (row.is_alive === false || row.is_alive === 'No'))
+                || (name === 'reminders' && ['Completed', 'Cancelled'].includes(row.status))
+                || (name === 'loans' && ['Closed'].includes(row.loan_status))
+                || (name === 'stocks' && row.status === 'Sold');
+            const enter = this._animateRows && rowIndex < 14 ? ` style="--i:${rowIndex}"` : '';
+            rowIndex++;
+            html += `<tr data-id="${esc(row.id)}" tabindex="0"${muted ? ' class="is-muted"' : ''}${enter}>${cols.map(c => this.renderCell(c, row)).join('')}${this.rowActions(row)}</tr>`;
         }
-        this._familyMembers = familyMembers;
-
-        pageData.forEach(record => {
-            const row = document.createElement('tr');
-
-            if (this.currentTable === 'files') {
-                // FIXED: Specialized rendering for Files & Documents with working preview
-                row.innerHTML = `
-                    <td><span class="record-id">#${record.id || 'N/A'}</span></td>
-                    <td>${record.record_id || 'N/A'}</td>
-                    <td>${record.record_type || 'N/A'}</td>
-                    <td title="${record.file_name || ''}">${this.truncateText(record.file_name || '', 30)}</td>
-                    <td>${this.formatFileSize(record.file_size || 0)}</td>
-                    <td>${this.getFileTypeDisplay(record.mime_type || '')}</td>
-                    <td class="actions-cell">
-                        <div class="action-buttons">
-                            ${record.mime_type && record.mime_type.startsWith('image/') ?
-                        `<button class="action-btn-small view-btn" onclick="app.previewFileFromTable('${record.id}')" title="Preview Image">🖼️</button>` :
-                        ''
-                    }
-                            <button class="action-btn-small download-btn" onclick="(async () => { await app.downloadFileFromTable('${record.id}'); })();" title="Download File">⬇️</button>
-                            <button class="action-btn-small delete-btn" onclick="(async () => { await app.deleteFileFromTable('${record.id}'); })();" title="Delete File">🗑️</button>
-                        </div>
-                    </td>
-                `;
-            } else if (this.currentTable === 'income_sheet') {
-                // Specialized rendering for Income Sheet with color coding for Credit/Debit
-                const displayFields = this.currentDisplayFields || [
-                    { name: 'entry_date', label: 'Date', type: 'date' },
-                    { name: 'narration', label: 'Narration' },
-                    { name: 'transaction_type', label: 'Type' },
-                    { name: 'amount', label: 'Amount', step: '0.01' },
-                    { name: 'category', label: 'Category' }
-                ];
-
-                row.innerHTML = `
-                    ${displayFields.map(field => {
-                    let value = record[field.name] || '';
-                    let className = 'cell-content';
-
-                    if (field.type === 'date' && value) {
-                        value = new Date(value).toLocaleDateString();
-                    } else if (field.type === 'datetime-local' && value) {
-                        value = new Date(value).toLocaleString();
-                    } else if (typeof value === 'number' && field.step === '0.01') {
-                        if (field.name.toLowerCase().includes('percent') || field.name.toLowerCase().includes('rate')) {
-                            value = value + '%';
-                        } else {
-                            value = '₹' + value.toLocaleString();
-                        }
-                    }
-
-                    // Add color coding for Credit (green) and Debit (red)
-                    if (field.name === 'transaction_type') {
-                        if (value === 'Credit') {
-                            className = 'cell-content credit-badge';
-                            value = '↑ ' + value;
-                        } else if (value === 'Debit') {
-                            className = 'cell-content debit-badge';
-                            value = '↓ ' + value;
-                        }
-                    }
-
-                    return `<td title="${value}"><span class="${className}">${this.truncateText(value, 40)}</span></td>`;
-                }).join('')}
-                    <td class="files-cell">
-                        <div class="file-actions" id="files-${record.id}">
-                            <button class="file-btn upload" onclick="app.uploadFileToRecord('${this.currentTable}', '${record.id}')" title="Upload File">📎</button>
-                            <button class="file-btn view" onclick="app.viewFilesForRecord('${this.currentTable}', '${record.id}')" title="View Files">📁</button>
-                            <span class="file-count" id="file-count-${record.id}" style="display:none">0</span>
-                        </div>
-                    </td>
-                    <td class="actions-cell">
-                        <div class="action-buttons">
-                            <button class="action-btn-small view-btn" onclick="app.viewRecord('${record.id}')" title="View Details">👁️</button>
-                            <button class="action-btn-small edit-btn" onclick="app.editRecord('${record.id}')" title="Edit Record">✏️</button>
-                            <button class="action-btn-small delete-btn" onclick="app.deleteRecord('${record.id}')" title="Delete Record">🗑️</button>
-                        </div>
-                    </td>
-                `;
-
-                // Load file count for this record
-                this.loadRecordFiles(this.currentTable, record.id);
-            } else if (this.currentTable === 'cards') {
-                // Cards rendering - no ID column
-                const displayFields = this.currentDisplayFields || [];
-
-                row.innerHTML = `
-                    ${displayFields.map(field => {
-                    let value = record[field.name] || '';
-
-                    // Show family member name instead of ID
-                    if (field.name === 'family_member_id' && value) {
-                        const member = familyMembers.find(m => m.id == value);
-                        value = member ? `${member.name} (${member.relationship || 'Family'})` : `ID: ${value}`;
-                    } else if (field.type === 'date' && value) {
-                        value = new Date(value).toLocaleDateString();
-                    } else if (field.type === 'datetime-local' && value) {
-                        value = new Date(value).toLocaleString();
-                    } else if (typeof value === 'number') {
-                        if (field.step === '0.01') {
-                            if (field.name.toLowerCase().includes('percent') || field.name.toLowerCase().includes('rate')) {
-                                value = value + '%';
-                            } else {
-                                value = '₹' + value.toLocaleString();
-                            }
-                        }
-                    }
-
-                    return `<td title="${value}"><span class="cell-content">${this.truncateText(value, 40)}</span></td>`;
-                }).join('')}
-                    <td class="files-cell">
-                        <div class="file-actions" id="files-${record.id}">
-                            <button class="file-btn upload" onclick="app.uploadFileToRecord('${this.currentTable}', '${record.id}')" title="Upload File">📎</button>
-                            <button class="file-btn view" onclick="app.viewFilesForRecord('${this.currentTable}', '${record.id}')" title="View Files">📁</button>
-                            <span class="file-count" id="file-count-${record.id}" style="display:none">0</span>
-                        </div>
-                    </td>
-                    <td class="actions-cell">
-                        <div class="action-buttons">
-                            <button class="action-btn-small view-btn" onclick="app.viewRecord('${record.id}')" title="View Details">👁️</button>
-                            <button class="action-btn-small edit-btn" onclick="app.editRecord('${record.id}')" title="Edit Record">✏️</button>
-                            <button class="action-btn-small delete-btn" onclick="app.deleteRecord('${record.id}')" title="Delete Record">🗑️</button>
-                        </div>
-                    </td>
-                `;
-            } else if (this.currentTable === 'stocks') {
-                // Portfolio view — computed live from Yahoo quotes + hold price
-                row.innerHTML = this.renderStockRow(record, familyMembers);
-                this.loadRecordFiles(this.currentTable, record.id);
-            } else {
-                // Standard rendering for all other tables (personal_info, family_members, etc.)
-                const displayFields = this.currentDisplayFields || [];
-
-                row.innerHTML = `
-                    <td><span class="record-id">#${record.id || 'N/A'}</span></td>
-                    ${displayFields.map(field => {
-                    let value = record[field.name] || '';
-
-                    // Show family member name instead of ID
-                    if (field.name === 'family_member_id' && value) {
-                        const member = familyMembers.find(m => m.id == value);
-                        value = member ? `${member.name} (${member.relationship || 'Family'})` : `ID: ${value}`;
-                    } else if (field.type === 'date' && value) {
-                        value = new Date(value).toLocaleDateString();
-                    } else if (field.type === 'datetime-local' && value) {
-                        value = new Date(value).toLocaleString();
-                    } else if (typeof value === 'number') {
-                        if (field.step === '0.01') {
-                            if (field.name.toLowerCase().includes('percent') || field.name.toLowerCase().includes('rate')) {
-                                value = value + '%';
-                            } else {
-                                value = '₹' + value.toLocaleString();
-                            }
-                        }
-                    }
-
-                    return `<td title="${value}"><span class="cell-content">${this.truncateText(value, 40)}</span></td>`;
-                }).join('')}
-                    <td class="files-cell">
-                        <div class="file-actions" id="files-${record.id}">
-                            <button class="file-btn upload" onclick="app.uploadFileToRecord('${this.currentTable}', '${record.id}')" title="Upload File">📎</button>
-                            <button class="file-btn view" onclick="app.viewFilesForRecord('${this.currentTable}', '${record.id}')" title="View Files">📁</button>
-                            <span class="file-count" id="file-count-${record.id}" style="display:none">0</span>
-                        </div>
-                    </td>
-                    <td class="actions-cell">
-                        <div class="action-buttons">
-                            <button class="action-btn-small view-btn" onclick="app.viewRecord('${record.id}')" title="View Details">👁️</button>
-                            <button class="action-btn-small edit-btn" onclick="app.editRecord('${record.id}')" title="Edit Record">✏️</button>
-                            <button class="action-btn-small delete-btn" onclick="app.deleteRecord('${record.id}')" title="Delete Record">🗑️</button>
-                        </div>
-                    </td>
-                `;
-            }
-
-            tbody.appendChild(row);
-        });
-
+        tbody.classList.toggle('rows-entering', !!this._animateRows);
+        this._animateRows = false;
+        tbody.innerHTML = html;
+        window.refreshIcons?.();
         this.updatePagination();
     }
 
     // ─── Stocks portfolio: live quotes + computed P&L ────────────────
     async loadStockQuotes(data) {
         this.stockQuotes = {};
-        const symbols = [...new Set((data || [])
-            .map(r => (r.stock_name || '').trim().toUpperCase())
-            .filter(Boolean))];
-        if (!symbols.length) return;
-        try {
-            const res = await this.apiRequest(
-                `/api/stock-quotes?symbols=${encodeURIComponent(symbols.join(','))}`,
-                'GET', null, { showLoader: false }
-            );
-            if (res && res.quotes) this.stockQuotes = res.quotes;
-        } catch (e) {
-            console.warn('Stock quotes fetch failed:', e);
-        }
+        this.stockQuotes = await this.fetchStockQuotes(data);
     }
 
-    _stockCalc(record) {
+    _stockCalc(record, quotes = this.stockQuotes) {
         const symbol = (record.stock_name || '').trim();
-        const q = this.stockQuotes ? this.stockQuotes[symbol.toUpperCase()] : null;
+        const q = quotes ? quotes[symbol.toUpperCase()] : null;
         const livePrice = q && q.price != null ? Number(q.price) : null;
         const manualPrice = (record.value != null && record.value !== '') ? Number(record.value) : null;
         const price = livePrice != null ? livePrice : manualPrice;
@@ -2158,150 +2147,45 @@ class DataManager {
         return Number(n).toLocaleString('en-IN', { minimumFractionDigits: dec, maximumFractionDigits: dec });
     }
 
-    renderStockRow(record, familyMembers = []) {
-        const c = this._stockCalc(record);
-        const member = (familyMembers || []).find(m => m.id == record.family_member_id);
-        const person = member ? member.name : (record.family_member_id ? `ID ${record.family_member_id}` : '—');
-        // The stock display name: use `name`, but if it's blank or is just the
-        // linked person's name (legacy data), fall back to the symbol.
-        let displayName = (record.name || '').trim();
-        if (!displayName || (member && displayName.toLowerCase() === String(member.name || '').toLowerCase())) {
-            displayName = c.symbol || '—';
-        }
-        const sign = v => (v == null ? '' : (v >= 0 ? 'pos' : 'neg'));
-        const priceCell = c.price != null
-            ? this._money(c.price) + (c.livePrice == null && c.manualPrice != null
-                ? ' <span class="px-manual" title="manual price — no live quote">~</span>' : '')
-            : '—';
-        const changeTxt = c.change != null ? (c.change >= 0 ? '+' : '') + this._num(c.change) : '—';
-        const pctTxt = c.changePct != null ? (c.changePct >= 0 ? '+' : '') + this._num(c.changePct) + '%' : '—';
-        const pnlTxt = c.pnl != null ? this._money(Math.abs(c.pnl)) + (c.pnl >= 0 ? ' ▲' : ' ▼') : '—';
-        return `
-            <td title="${this.escapeHtml(person)}"><span class="cell-content">${this.truncateText(person, 20)}</span></td>
-            <td><span class="stock-symbol">${this.escapeHtml(c.symbol) || '—'}</span></td>
-            <td title="${this.escapeHtml(displayName)}"><span class="cell-content">${this.truncateText(displayName, 26)}</span></td>
-            <td class="num">${priceCell}</td>
-            <td class="num ${sign(c.change)}">${changeTxt}</td>
-            <td class="num ${sign(c.changePct)}">${pctTxt}</td>
-            <td class="num">${c.shares ? c.shares.toLocaleString('en-IN') : '—'}</td>
-            <td class="num">${this._money(c.currentValue)}</td>
-            <td class="num">${this._money(c.holdPrice)}</td>
-            <td class="num">${this._money(c.holdValue)}</td>
-            <td class="num ${sign(c.pnl)} pnl-cell">${pnlTxt}</td>
-            <td class="files-cell">
-                <div class="file-actions" id="files-${record.id}">
-                    <button class="file-btn upload" onclick="app.uploadFileToRecord('${this.currentTable}', '${record.id}')" title="Upload File">📎</button>
-                    <button class="file-btn view" onclick="app.viewFilesForRecord('${this.currentTable}', '${record.id}')" title="View Files">📁</button>
-                    <span class="file-count" id="file-count-${record.id}" style="display:none">0</span>
-                </div>
-            </td>
-            <td class="actions-cell">
-                <div class="action-buttons">
-                    <button class="action-btn-small view-btn" onclick="app.viewRecord('${record.id}')" title="View Details">👁️</button>
-                    <button class="action-btn-small edit-btn" onclick="app.editRecord('${record.id}')" title="Edit Record">✏️</button>
-                    <button class="action-btn-small delete-btn" onclick="app.deleteRecord('${record.id}')" title="Delete Record">🗑️</button>
-                </div>
-            </td>
-        `;
-    }
 
-    renderStocksSummary(data) {
-        const container = document.getElementById('tableChartContainer');
-        if (!container) return;
-        let invested = 0, current = 0, pnl = 0, comparableHold = 0, priced = 0;
-        const total = (data || []).length;
-        (data || []).forEach(r => {
-            const c = this._stockCalc(r);
-            if (c.holdValue != null) invested += c.holdValue;
-            if (c.currentValue != null) { current += c.currentValue; priced++; }
-            if (c.pnl != null) { pnl += c.pnl; comparableHold += c.holdValue; }
-        });
-        const pnlPct = comparableHold ? (pnl / comparableHold * 100) : null;
-        const cls = pnl >= 0 ? 'pos' : 'neg';
-        const arrow = pnl >= 0 ? '▲' : '▼';
-        container.style.display = 'block';
-        container.innerHTML = `
-            <div class="stocks-summary">
-                <div class="stock-tile">
-                    <div class="tile-label">Invested (Hold Value)</div>
-                    <div class="tile-value">${this._money(invested)}</div>
-                </div>
-                <div class="stock-tile">
-                    <div class="tile-label">Current Value</div>
-                    <div class="tile-value">${this._money(current)}</div>
-                </div>
-                <div class="stock-tile ${cls}">
-                    <div class="tile-label">Overall P&amp;L</div>
-                    <div class="tile-value">${this._money(Math.abs(pnl))} ${arrow}${pnlPct != null ? ` <span class="tile-pct">(${pnl >= 0 ? '+' : '−'}${this._num(Math.abs(pnlPct))}%)</span>` : ''}</div>
-                </div>
-                <div class="stock-tile muted">
-                    <div class="tile-label">Live Prices</div>
-                    <div class="tile-value">${priced}/${total} <span class="tile-pct">fetched</span></div>
-                </div>
-            </div>
-        `;
+    renderStocksSummary(data, { updating = false } = {}) {
+        const box = document.getElementById('tableChartContainer');
+        if (!box || !(data || []).length) return;
+        const t = this.portfolioTotals(data);
+        // Full rupees on wide screens, lakh/crore on phones.
+        const both = (v, o = {}) => `<span class="full">${money(v, o)}</span><span class="compact">${money(v, { ...o, compact: true })}</span>`;
+        box.style.display = 'block';
+        box.innerHTML = `<div class="kpis kpi-cards">
+            ${kpi('Value', both(t.current), t.today != null ? `${money(t.today, { signed: true })} today` : '')}
+            ${kpi('Invested', both(t.invested))}
+            ${kpi('P&amp;L', both(t.pnl, { signed: true }), t.pnlPct != null ? pct(t.pnlPct, { signed: true }) : '')}
+        </div>`;
+        const st = document.getElementById('pageStatus');
+        if (st && this.currentSection === 'stocks') {
+            st.innerHTML = updating ? '<span class="status-dot"></span>Updating'
+                : t.live === t.total ? '<span class="status-dot pos"></span>Live'
+                    : t.live ? `<span class="status-dot warn"></span>${t.live}/${t.total} live`
+                        : '<span class="status-dot"></span>Prices delayed';
+        }
     }
 
     sortStocks(key) {
-        if (this.stockSort && this.stockSort.key === key) {
-            this.stockSort.dir *= -1;          // same column → flip direction
-        } else {
-            this.stockSort = { key, dir: 1 };   // new column → ascending
-        }
-        const dir = this.stockSort.dir;
-        const fam = this._familyMembers || [];
-        const valueOf = (r) => {
-            const c = this._stockCalc(r);
-            switch (key) {
-                case 'person': { const m = fam.find(x => x.id == r.family_member_id); return (m ? m.name : '').toLowerCase(); }
-                case 'symbol': return (r.stock_name || '').toLowerCase();
-                case 'name': return (r.name || '').toLowerCase();
-                case 'price': return c.price;
-                case 'change': return c.change;
-                case 'pct': return c.changePct;
-                case 'shares': return c.shares;
-                case 'cv': return c.currentValue;
-                case 'hold': return c.holdPrice;
-                case 'hv': return c.holdValue;
-                case 'pnl': return c.pnl;
-                default: return null;
-            }
-        };
-        this.filteredData.sort((a, b) => {
-            const va = valueOf(a), vb = valueOf(b);
-            if (va == null && vb == null) return 0;
-            if (va == null) return 1;   // blanks always sort last
-            if (vb == null) return -1;
-            if (typeof va === 'string' || typeof vb === 'string') {
-                return dir * String(va).localeCompare(String(vb));
-            }
-            return dir * (va - vb);
-        });
-        this.currentPage = 1;
-        this.createTableHeaders(this.tables['stocks'], 'stocks');
-        this.renderTableData();
+        this.sortBy(key);
     }
 
     // NEW: Update pagination controls
     updatePagination() {
         const perPage = this.currentTable === 'stocks' ? Math.max(this.filteredData.length, 1) : this.recordsPerPage;
-        const totalPages = Math.ceil(this.filteredData.length / perPage) || 1;
-        const currentPageEl = document.getElementById('currentPage');
-        const totalPagesEl = document.getElementById('totalPages');
-
-        if (currentPageEl) currentPageEl.textContent = this.currentPage;
-        if (totalPagesEl) totalPagesEl.textContent = totalPages;
-
-        // Update button states
-        const firstPageBtn = document.getElementById('firstPage');
-        const prevPageBtn = document.getElementById('prevPage');
-        const nextPageBtn = document.getElementById('nextPage');
-        const lastPageBtn = document.getElementById('lastPage');
-
-        if (firstPageBtn) firstPageBtn.disabled = this.currentPage === 1;
-        if (prevPageBtn) prevPageBtn.disabled = this.currentPage === 1;
-        if (nextPageBtn) nextPageBtn.disabled = this.currentPage >= totalPages;
-        if (lastPageBtn) lastPageBtn.disabled = this.currentPage >= totalPages;
+        const total = this.filteredData.length;
+        const pages = Math.ceil(total / perPage) || 1;
+        const first = total ? (this.currentPage - 1) * perPage + 1 : 0;
+        const last = Math.min(this.currentPage * perPage, total);
+        const bar = document.querySelector('#tableSection .pagination');
+        if (bar) bar.style.display = pages > 1 ? '' : 'none';
+        const info = document.getElementById('paginationInfo');
+        if (info) info.textContent = `${first}–${last} of ${total}`;
+        [['firstPage', this.currentPage <= 1], ['prevPage', this.currentPage <= 1], ['nextPage', this.currentPage >= pages], ['lastPage', this.currentPage >= pages]]
+            .forEach(([id, off]) => { const b = document.getElementById(id); if (b) b.disabled = off; });
     }
 
     // NEW: Go to specific page
@@ -2317,150 +2201,45 @@ class DataManager {
 
     // NEW: Toggle empty state visibility
     toggleEmptyState(show) {
-        const emptyState = document.getElementById('emptyState');
-        const tableContainer = document.getElementById('tableContainer');
-
-        if (emptyState) {
-            emptyState.style.display = show ? 'flex' : 'none';
-        }
-        if (tableContainer) {
-            tableContainer.style.display = show ? 'none' : 'block';
+        const empty = document.getElementById('emptyState');
+        const wrap = document.querySelector('#tableSection .table-container');
+        const pager = document.querySelector('#tableSection .pagination');
+        if (wrap) wrap.style.display = show ? 'none' : '';
+        if (pager && show) pager.style.display = 'none';
+        if (!empty) return;
+        empty.style.display = show ? 'flex' : 'none';
+        if (!show) return;
+        const table = this.tables[this.currentTable];
+        const text = document.getElementById('emptyStateText');
+        const btn = document.getElementById('emptyStateBtn');
+        if (!text || !btn) return;
+        const noneInView = this.currentTable === 'income_sheet' && !this._loadError && !!this._originalTableData?.length && !this.cashModel().rows.length;
+        btn.hidden = noneInView;
+        if (noneInView) {
+            text.textContent = 'No entries yet';
+        } else if (this._loadError) {
+            text.textContent = `Couldn't load ${(table?.name || 'records').toLowerCase()}`;
+            btn.textContent = 'Retry';
+            btn.onclick = () => this.loadTable(this.currentTable);
+        } else if ((this._originalTableData || []).length) {
+            text.textContent = this.searchTerm ? `No results for “${this.searchTerm}”` : 'No matches';
+            btn.textContent = 'Clear';
+            btn.onclick = () => this.clearSearchAndFilters();
+        } else {
+            text.textContent = `No ${(table?.name || 'records').toLowerCase()} yet`;
+            btn.textContent = `New ${VIEW[this.currentTable]?.noun || 'record'}`;
+            btn.onclick = () => this.showRecordForm();
         }
     }
 
     // NEW: Simple Shareholdings Bar Chart (Company vs %)
-    renderShareholdingsChart(data) {
-        const chartContainer = document.getElementById('tableChartContainer');
-        if (!chartContainer) return;
-
-        // Group by company: each company can have multiple holders (multiple bars)
-        const companyMap = new Map();
-
-        (data || [])
-            .filter(item => item && item.shareholding_percent != null && !isNaN(item.shareholding_percent))
-            .forEach(item => {
-                const holder = (item.holder_name || '').toString().trim();
-                const company = (item.company_name || '').toString().trim();
-                const percent = Number(item.shareholding_percent);
-                if (!company) return;
-
-                if (!companyMap.has(company)) companyMap.set(company, []);
-                companyMap.get(company).push({ holder, percent: Number(percent.toFixed(2)) });
-            });
-
-        const chartData = Array.from(companyMap.entries()).map(([company, entries]) => ({
-            company,
-            entries
-        }));
-
-        if (chartData.length === 0) {
-            chartContainer.style.display = 'block';
-            chartContainer.innerHTML = `
-                <div class="empty-state">
-                    <div class="empty-icon">📊</div>
-                    <h3>No Shareholding Data</h3>
-                    <p>Add shareholding records with Company Name and Shareholding % to see the graph.</p>
-                </div>
-            `;
-            return;
-        }
-
-        const maxPercent = Math.max(...chartData.flatMap(g => g.entries.map(e => e.percent)), 0);
-        const chartMax = Math.max(100, Math.ceil(maxPercent / 10) * 10);
-        const tickCount = 5;
-        const ticks = Array.from({ length: tickCount + 1 }, (_, i) => Math.round((chartMax / tickCount) * (tickCount - i)));
-
-        chartContainer.style.display = 'block';
-        chartContainer.innerHTML = `
-            <div class="shareholdings-chart">
-                <div class="shareholdings-chart-header">
-                    <h3>Shareholding Breakdown</h3>
-                    <p>Company vs Shareholding % (stacked by holder)</p>
-                </div>
-
-                <div class="shareholdings-chart-frame" style="--bar-count:${chartData.length}">
-                    <div class="shareholdings-y-axis">
-                        ${ticks.map(t => `<div class="shareholdings-y-tick"><span>${t}%</span></div>`).join('')}
-                    </div>
-
-                    <div class="shareholdings-plot">
-                        <div class="shareholdings-bars">
-                            ${chartData.map((group, groupIndex) => {
-            const totalPercent = group.entries.reduce((sum, e) => sum + e.percent, 0);
-            const remainingPercent = Math.max(0, 100 - totalPercent);
-            const segments = [...group.entries];
-            if (remainingPercent > 0.1) {
-                segments.push({ holder: 'Others', percent: Number(remainingPercent.toFixed(2)), isOthers: true });
-            }
-            let accumulatedHeight = 0;
-            return `
-                                <div class="shareholdings-bar-group">
-                                    <div class="shareholdings-x-label">${group.company}</div>
-                                    <div class="shareholdings-bar-stacked">
-                                        ${segments.map((seg, segIndex) => {
-                const isDeepesh = seg.holder.toLowerCase() === 'deepesh';
-                const isSpecified = !seg.isOthers && seg.holder.toLowerCase() !== 'others';
-                const color = isDeepesh ? '#22c55e' : (isSpecified ? '#b3c4e0ff' : '#eba67cff');
-                const segmentHeight = (seg.percent / 100) * 100;
-                const bottom = accumulatedHeight;
-                accumulatedHeight += segmentHeight;
-                const label = `${seg.holder} | ${seg.percent}%`;
-                const displayLabel = `${seg.holder} ${seg.percent}%`;
-                const showText = segmentHeight >= 12;
-                return `
-                                            <div class="shareholdings-bar-segment" title="${label}" style="height:${segmentHeight}%; bottom:${bottom}%; background:${color};">
-                                                ${showText ? `<span class="shareholdings-segment-label">${displayLabel}</span>` : ''}
-                                            </div>
-                                        `;
-            }).join('')}
-                                    </div>
-                                </div>
-                            `;
-        }).join('')}
-                        </div>
-                    </div>
-
-                    <div class="shareholdings-scrollbar" style="display:none;">
-                        <input class="shareholdings-scroll-range" type="range" min="0" value="0" step="1" aria-label="Scroll chart" />
-                    </div>
-                </div>
-            </div>
-        `;
-
-        const plot = chartContainer.querySelector('.shareholdings-plot');
-        const scrollbar = chartContainer.querySelector('.shareholdings-scrollbar');
-        const range = chartContainer.querySelector('.shareholdings-scroll-range');
-        if (!plot || !scrollbar || !range) return;
-
-        const syncRangeToPlot = () => {
-            const maxScroll = Math.max(0, plot.scrollWidth - plot.clientWidth);
-            if (maxScroll <= 0) {
-                scrollbar.style.display = 'none';
-                range.max = '0';
-                range.value = '0';
-                return;
-            }
-
-            scrollbar.style.display = 'block';
-            range.max = String(maxScroll);
-            range.value = String(Math.min(maxScroll, Math.max(0, plot.scrollLeft)));
-        };
-
-        range.addEventListener('input', () => {
-            plot.scrollLeft = Number(range.value) || 0;
-        });
-
-        plot.addEventListener('scroll', () => {
-            range.value = String(plot.scrollLeft);
-        }, { passive: true });
-
-        syncRangeToPlot();
-        window.addEventListener('resize', syncRangeToPlot);
-    }
+    // One bar per company: your stake (accent), the rest of the family (lighter), everyone else (track).
+    // One bar per company: your stake (accent), the rest of the family (lighter), everyone else (track).
+    // One bar per company: your stake (accent), the rest of the family (lighter), everyone else (track).
 
     // COMPLETELY NEW: Working Family Tree System
     showFamilyTreeSection() {
-        console.log('🌳 Showing Family Tree section...');
+        log('🌳 Showing Family Tree section...');
 
         const familyTreeSection = document.getElementById('familyTreeSection');
         const pageTitle = document.getElementById('pageTitle');
@@ -2480,127 +2259,77 @@ class DataManager {
 
     // COMPLETELY NEW: Render Family Tree with Real Data
     async renderFamilyTree() {
-        console.log('🎨 Rendering Family Tree...');
-
-        const familyTreeSection = document.getElementById('familyTreeSection');
-        if (!familyTreeSection) return;
-
-        // Get family members data from PostgreSQL
+        const box = document.getElementById('familyTreeSection');
+        if (!box) return;
         try {
-            const familyData = await this.getTableData('family_members');
-            console.log('👥 Family data:', familyData);
-
-            familyTreeSection.innerHTML = `
-                <div class="family-tree-header">
-                    <div class="family-tree-info">
-                        <h2>👨‍👩‍👧‍👦 Family Tree</h2>
-                        <p>Visual representation of your family relationships</p>
-                    </div>
-                    <div class="family-tree-actions">
-                        <button class="btn btn-secondary" onclick="app.addSelfToFamily()">
-                            <span>👤</span>
-                            <span>Add Yourself</span>
-                        </button>
-                        <button class="btn btn-secondary" onclick="app.showSection('family_members')">
-                            <span>👨‍👩‍👧‍👦</span>
-                            <span>Manage Members</span>
-                        </button>
-                        <button class="btn btn-primary" onclick="app.addFamilyMember()">
-                            <span>➕</span>
-                            <span>Add Member</span>
-                        </button>
-                    </div>
-                </div>
-
-                <div class="family-tree-container">
-                    ${familyData.length === 0 ? this.renderEmptyFamilyTree() : this.renderFamilyTreeChart(familyData)}
-                </div>
-
-                <div class="family-tree-legend">
-                    <h3>🎨 Legend</h3>
-                    <div class="legend-items">
-                        <div class="legend-item">
-                            <span class="legend-color male"></span>
-                            <span>Male</span>
-                        </div>
-                        <div class="legend-item">
-                            <span class="legend-color female"></span>
-                            <span>Female</span>
-                        </div>
-                        <div class="legend-item">
-                            <span class="legend-color other"></span>
-                            <span>Other</span>
-                        </div>
-                    </div>
-                </div>
-            `;
+            const [members, stocks, properties, shareholdings, assets] = await Promise.all(
+                ['family_members', 'stocks', 'properties', 'shareholdings', 'assets'].map(t => this.getTableData(t)));
+            this._familyMembers = members;
+            if (this.currentSection === 'family-tree') this.setPageMeta('Family', members.length || '');
+            if (!members.length) { box.innerHTML = this.renderEmptyFamilyTree(); return; }
+            const wealth = this.familyWealth({ stocks, properties, shareholdings, assets });
+            box.innerHTML = this.renderFamilyTreeChart(members, wealth);
+            window.refreshIcons?.();
+            requestAnimationFrame(() => this.drawFamilyLinks());
         } catch (error) {
             console.error('Error rendering family tree:', error);
-            familyTreeSection.innerHTML = `
-                <div class="empty-family-tree">
-                    <div class="empty-icon">⚠️</div>
-                    <h3>Error Loading Family Data</h3>
-                    <p>Failed to load family members from database</p>
-                </div>
-            `;
+            box.innerHTML = '<div class="empty-state"><p>Couldn\'t load family</p><button type="button" class="btn btn-secondary" onclick="app.renderFamilyTree()">Retry</button></div>';
         }
     }
 
     // NEW: Empty Family Tree
     renderEmptyFamilyTree() {
-        return `
-            <div class="empty-family-tree">
-                <div class="empty-icon">🌳</div>
-                <h3>No Family Members Found</h3>
-                <p>Start building your family tree by adding yourself and your family members</p>
-                <div class="empty-actions">
-                    <button class="btn btn-primary" onclick="app.addSelfToFamily()">
-                        <span>👤</span>
-                        <span>Add Yourself First</span>
-                    </button>
-                    <button class="btn btn-secondary" onclick="app.addFamilyMember()">
-                        <span>👨‍👩‍👧‍👦</span>
-                        <span>Add Family Member</span>
-                    </button>
-                </div>
-            </div>
-        `;
+        return '<div class="empty-state"><p>No family yet</p><button type="button" class="btn btn-secondary" onclick="app.addSelfToFamily()">Add yourself</button></div>';
     }
 
     // NEW: Working Family Tree Chart
-    renderFamilyTreeChart(familyData) {
-        console.log('📊 Rendering family tree chart with data:', familyData);
+    renderFamilyTreeChart(members, wealth = new Map()) {
+        const gens = this.organizeFamilyByGeneration(members);
+        const rel = (m) => String(m.relationship || '').toLowerCase();
+        const genHueOf = { '1': 'slate', '2': 'violet', '3': 'blue', '4': 'green', '5': 'amber' };
+        // Couples sit together: grandparents (in order), father+mother, self+spouse.
+        const pairUp = (list, a, b) => {
+            const left = list.filter(m => a.includes(rel(m))), right = list.filter(m => b.includes(rel(m)));
+            const pairs = [];
+            while (left.length && right.length) pairs.push([left.shift(), right.shift()]);
+            const used = new Set(pairs.flat());
+            return [...pairs, ...list.filter(m => !used.has(m)).map(m => [m])];
+        };
+        const groupsFor = (g, list) => g === '1' ? pairUp(list, ['grandfather'], ['grandmother'])
+            : g === '2' ? pairUp(list, ['father'], ['mother'])
+                : g === '3' ? pairUp(list, ['self'], ['spouse'])
+                    : list.map(m => [m]);
 
-        // Group family members by generation/relationship
-        const generations = this.organizeFamilyByGeneration(familyData);
+        // Strip: members, generations, next birthday, family wealth.
+        const alive = members.filter(m => m.is_alive !== false && m.is_alive !== 'No');
+        const gensUsed = Object.keys(gens).filter(g => g !== '5' && gens[g].length).length;
+        const bdays = alive.map(m => ({ m, n: this.daysToBirthday(m.date_of_birth) })).filter(x => x.n !== null).sort((a, b) => a.n - b.n);
+        const next = bdays[0];
+        const total = [...wealth.values()].reduce((a, v) => a + v, 0);
+        const stat = (ic, color, label, value) => `<div class="fam-stat">${chipIcon(ic, color)}<span><span class="fam-stat-label">${label}</span><span class="fam-stat-value">${value}</span></span></div>`;
+        const strip = `<div class="fam-stats">
+            ${stat('users', 'blue', 'Members', alive.length)}
+            ${stat('git-fork', 'violet', 'Generations', gensUsed || 1)}
+            ${next ? stat('cake', 'rose', 'Next birthday', `${esc(String(next.m.name || '').split(/\s+/)[0])} · ${next.n === 0 ? 'Today!' : esc(relDay(this.nextBirthday(next.m.date_of_birth)))}`) : ''}
+            ${total ? stat('gem', 'green', 'Family holds', money(total, { compact: true })) : ''}
+        </div>`;
 
-        let html = '<div class="family-tree">';
-
-        // Render each generation
-        Object.keys(generations).sort().forEach(generation => {
-            const members = generations[generation];
-            if (members.length > 0) {
-                html += `
-                    <div class="generation">
-                        <h3 class="generation-title">${this.getGenerationTitle(generation)}</h3>
-                        <div class="family-members-row">
-                            ${members.map(member => this.renderFamilyMemberCard(member)).join('')}
-                        </div>
-                    </div>
-                `;
-            }
-        });
-
-        html += '</div>';
-        return html;
+        const tree = Object.keys(gens).sort().filter(g => gens[g].length).map((g, gi) => {
+            const groups = groupsFor(g, gens[g]).map(group => group.length === 2
+                ? `<div class="ft-couple">${this.renderFamilyMemberCard(group[0], wealth)}<span class="ft-heart" aria-hidden="true">${icon('heart')}</span>${this.renderFamilyMemberCard(group[1], wealth)}</div>`
+                : this.renderFamilyMemberCard(group[0], wealth)).join('');
+            return `<div class="ft-gen" data-gen="${g}" style="--g:${gi}"><div class="ft-gen-title c-${genHueOf[g]}">${this.getGenerationTitle(g)}</div><div class="ft-row">${groups}</div></div>`;
+        }).join('');
+        return `${strip}<div class="ftree">${tree}</div>`;
     }
 
     // NEW: Organize Family by Generation
     organizeFamilyByGeneration(familyData) {
+        // Keys sort top-down: oldest generation first.
         const generations = {
-            '1': [], // Self
-            '2': [], // Parents, Spouse
-            '3': [], // Grandparents, Siblings
+            '1': [], // Grandparents
+            '2': [], // Parents
+            '3': [], // Self, spouse, siblings
             '4': [], // Children
             '5': []  // Others
         };
@@ -2608,11 +2337,11 @@ class DataManager {
         familyData.forEach(member => {
             const relationship = (member.relationship || '').toLowerCase();
 
-            if (relationship === 'self') {
+            if (['grandfather', 'grandmother'].includes(relationship)) {
                 generations['1'].push(member);
-            } else if (['father', 'mother', 'spouse'].includes(relationship)) {
+            } else if (['father', 'mother'].includes(relationship)) {
                 generations['2'].push(member);
-            } else if (['grandfather', 'grandmother', 'brother', 'sister'].includes(relationship)) {
+            } else if (['self', 'spouse', 'brother', 'sister'].includes(relationship)) {
                 generations['3'].push(member);
             } else if (['son', 'daughter'].includes(relationship)) {
                 generations['4'].push(member);
@@ -2627,229 +2356,50 @@ class DataManager {
     // NEW: Get Generation Title
     getGenerationTitle(generation) {
         const titles = {
-            '1': '👤 You',
-            '2': '💑 Parents & Spouse',
-            '3': '👴👵 Grandparents & Siblings',
-            '4': '👶 Children',
-            '5': '👨‍👩‍👧‍👦 Extended Family'
+            '1': 'Grandparents',
+            '2': 'Parents',
+            '3': 'You',
+            '4': 'Children',
+            '5': 'Extended family'
         };
         return titles[generation] || 'Family Members';
     }
 
     // NEW: Render Family Member Card
-    renderFamilyMemberCard(member) {
-        const gender = (member.gender || '').toLowerCase();
-        const relationship = member.relationship || 'Unknown';
-        const age = member.date_of_birth ? this.calculateAge(member.date_of_birth) : 'Unknown';
-        const isAlive = member.is_alive !== 'No';
-
-        return `
-            <div class="family-member-card ${gender} ${!isAlive ? 'deceased' : ''}" onclick="app.showFamilyMemberDetails(${member.id})" style="cursor: pointer;">
-                <div class="member-avatar">
-                    ${this.getFamilyMemberIcon(relationship, gender)}
-                </div>
-                <div class="member-info">
-                    <h5>${member.name}</h5>
-                    <div class="member-relationship">${relationship}</div>
-                    <div class="member-age">Age: ${age}</div>
-                    ${member.occupation ? `<div class="member-occupation">${member.occupation}</div>` : ''}
-                    ${!isAlive ? '<div class="member-status deceased">🕊️ Deceased</div>' : ''}
-                </div>
-                <div class="member-actions" onclick="event.stopPropagation();">
-                    <button class="action-btn-small view-btn" onclick="app.viewFamilyMember(${member.id})" title="View Details">👁️</button>
-                    <button class="action-btn-small edit-btn" onclick="app.editFamilyMember(${member.id})" title="Edit Member">✏️</button>
-                    <button class="action-btn-small delete-btn" onclick="app.deleteFamilyMember(${member.id})" title="Remove Member">🗑️</button>
-                </div>
-            </div>
-        `;
+    renderFamilyMemberCard(m, wealth = new Map()) {
+        const alive = m.is_alive !== false && m.is_alive !== 'No';
+        const age = ageOf(m.date_of_birth);
+        const born = parseDate(m.date_of_birth);
+        const meta = [m.relationship, alive ? age : (born ? `b. ${born.getFullYear()}` : null)].filter(x => !isBlank(x)).join(' · ');
+        const self = (m.relationship || '').toLowerCase() === 'self';
+        const holds = wealth.get(String(m.id));
+        const n = alive ? this.daysToBirthday(m.date_of_birth) : null;
+        const bday = n !== null && n <= 30
+            ? `<span class="ft-bday${n === 0 ? ' is-today' : ''}">${icon('cake')}${n === 0 ? 'Birthday today!' : esc(relDay(this.nextBirthday(m.date_of_birth)))}</span>` : '';
+        return `<button type="button" class="member-card ft-card${self ? ' self' : ''}${alive ? '' : ' deceased'}${n === 0 ? ' bday-today' : ''}" data-member="${esc(m.id)}" data-mid="${esc(m.id)}">`
+            + `<span class="ft-avatar c-${genHue(m.relationship)}" aria-hidden="true">${esc(initials(m.name))}</span>`
+            + `<span class="ft-name">${esc(m.name)}${alive ? '' : ' <span aria-hidden="true">†</span><span class="sr-only">(deceased)</span>'}</span>`
+            + `<span class="ft-meta">${esc(meta)}</span>`
+            + (holds ? `<span class="ft-wealth" title="Linked stocks, property, shares and assets">${money(holds, { compact: true })}</span>` : '')
+            + bday + `</button>`;
     }
 
     // NEW: Show Family Member Details Modal
     async showFamilyMemberDetails(memberId) {
-        console.log('👤 Showing details for family member:', memberId);
-
-        try {
-            await this.withLoading(async () => {
-                // Fetch member data from API
-                const result = await this.apiRequest(`/api/family_members/${memberId}`, 'GET', null, { showLoader: false });
-                const member = result.data || result;
-
-                if (!member) {
-                    this.showToast('Family member not found', 'error');
-                    return;
-                }
-
-                const gender = (member.gender || '').toLowerCase();
-                const relationship = member.relationship || 'Unknown';
-                const age = member.date_of_birth ? this.calculateAge(member.date_of_birth) : 'Unknown';
-                const isAlive = member.is_alive !== 'No';
-
-                const linkedData = await this.fetchLinkedMemberData(member.id, member.name, { showLoader: false });
-
-                // Format dates
-                const birthDate = member.date_of_birth ? new Date(member.date_of_birth).toLocaleDateString() : 'Not specified';
-                const deathDate = member.date_of_death ? new Date(member.date_of_death).toLocaleDateString() : null;
-
-                // Create modal content with sections for linked data
-                const modalContent = `
-                <div class="family-member-details-modal">
-                    <div class="member-details-header">
-                        <div class="member-details-avatar ${gender}">
-                            ${this.getFamilyMemberIcon(relationship, gender)}
-                        </div>
-                        <div class="member-details-title">
-                            <h2>${member.name}</h2>
-                            <span class="member-details-relationship">${relationship}</span>
-                        </div>
-                    </div>
-                    
-                    <div class="member-details-body">
-                        <div class="details-section">
-                            <h4>📋 Basic Information</h4>
-                            <div class="details-grid">
-                                <div class="detail-item">
-                                    <span class="detail-label">Gender</span>
-                                    <span class="detail-value">${member.gender || 'Not specified'}</span>
-                                </div>
-                                <div class="detail-item">
-                                    <span class="detail-label">Age</span>
-                                    <span class="detail-value">${age}</span>
-                                </div>
-                                <div class="detail-item">
-                                    <span class="detail-label">Date of Birth</span>
-                                    <span class="detail-value">${birthDate}</span>
-                                </div>
-                                ${deathDate ? `
-                                <div class="detail-item">
-                                    <span class="detail-label">Date of Death</span>
-                                    <span class="detail-value">${deathDate}</span>
-                                </div>
-                                ` : ''}
-                                <div class="detail-item">
-                                    <span class="detail-label">Status</span>
-                                    <span class="detail-value">${isAlive ? '✅ Alive' : '🕊️ Deceased'}</span>
-                                </div>
-                            </div>
-                        </div>
-                        
-                        ${member.occupation ? `
-                        <div class="details-section">
-                            <h4>💼 Professional</h4>
-                            <div class="details-grid">
-                                <div class="detail-item full-width">
-                                    <span class="detail-label">Occupation</span>
-                                    <span class="detail-value">${member.occupation}</span>
-                                </div>
-                            </div>
-                        </div>
-                        ` : ''}
-                        
-                        ${member.contact_number || member.email ? `
-                        <div class="details-section">
-                            <h4>📞 Contact</h4>
-                            <div class="details-grid">
-                                ${member.contact_number ? `
-                                <div class="detail-item">
-                                    <span class="detail-label">Phone</span>
-                                    <span class="detail-value">${member.contact_number}</span>
-                                </div>
-                                ` : ''}
-                                ${member.email ? `
-                                <div class="detail-item">
-                                    <span class="detail-label">Email</span>
-                                    <span class="detail-value">${member.email}</span>
-                                </div>
-                                ` : ''}
-                            </div>
-                        </div>
-                        ` : ''}
-                        
-                        ${member.address ? `
-                        <div class="details-section">
-                            <h4>🏦 Address</h4>
-                            <div class="details-grid">
-                                <div class="detail-item full-width">
-                                    <span class="detail-value">${member.address}</span>
-                                </div>
-                            </div>
-                        </div>
-                        ` : ''}
-                        
-                        ${member.notes ? `
-                        <div class="details-section">
-                            <h4>📝 Notes</h4>
-                            <div class="details-grid">
-                                <div class="detail-item full-width">
-                                    <span class="detail-value notes">${member.notes}</span>
-                                </div>
-                            </div>
-                        </div>
-                        ` : ''}
-                        
-                        ${this.renderLinkedDataSections(linkedData, member.name)}
-                    </div>
-                    
-                    <div class="member-details-actions">
-                        <button class="btn btn-secondary" onclick="app.closeFamilyDetailsModal()">Close</button>
-                        <button class="btn btn-primary" onclick="app.editFamilyMember(${member.id}); app.closeFamilyDetailsModal();">Edit Member</button>
-                    </div>
-                </div>
-            `;
-
-                // Create and show modal
-                this.showFamilyDetailsModal(modalContent);
-            }, { text: 'Loading' });
-
-        } catch (error) {
-            console.error('Error loading family member details:', error);
-            this.showToast('Failed to load member details', 'error');
-        }
+        this.currentTable = 'family_members';
+        await this.viewRecord(memberId, 'family_members');
     }
 
     // NEW: Show Family Details Modal
-    showFamilyDetailsModal(content) {
-        // Remove existing modal if any
-        const existingModal = document.getElementById('familyDetailsModal');
-        if (existingModal) existingModal.remove();
-
-        // Create modal overlay
-        const modal = document.createElement('div');
-        modal.id = 'familyDetailsModal';
-        modal.className = 'modal-overlay';
-        modal.innerHTML = `
-            <div class="modal-content family-details-modal">
-                <button class="modal-close" onclick="app.closeFamilyDetailsModal()">&times;</button>
-                ${content}
-            </div>
-        `;
-
-        // Close on overlay click
-        modal.addEventListener('click', (e) => {
-            if (e.target === modal) this.closeFamilyDetailsModal();
-        });
-
-        document.body.appendChild(modal);
-        document.body.classList.add('modal-open');
-
-        // Animate in
-        setTimeout(() => modal.classList.add('show'), 10);
-    }
 
     // NEW: Close Family Details Modal
     closeFamilyDetailsModal() {
-        const modal = document.getElementById('familyDetailsModal');
-        if (modal) {
-            modal.classList.remove('show');
-            setTimeout(() => {
-                modal.remove();
-                document.body.classList.remove('modal-open');
-            }, 300);
-        }
+        this.closeModal();
     }
 
     // NEW: Fetch linked data for family member
     async fetchLinkedMemberData(memberId, memberName, { showLoader = true } = {}) {
-        console.log('🔗 Fetching linked data for:', memberName);
+        log('🔗 Fetching linked data for:', memberName);
 
         const linkedData = {
             properties: [],
@@ -2865,24 +2415,9 @@ class DataManager {
         if (!memberId && !memberName) return linkedData;
 
         try {
-            // Fetch tables sequentially with delays to avoid rate limiting
-            const delay = (ms) => new Promise(resolve => setTimeout(resolve, ms));
-            
-            const properties = await this.getTableData('properties', { showLoader });
-            await delay(100);
-            const policies = await this.getTableData('policies', { showLoader });
-            await delay(100);
-            const assets = await this.getTableData('assets', { showLoader });
-            await delay(100);
-            const banking = await this.getTableData('banking_details', { showLoader });
-            await delay(100);
-            const stocks = await this.getTableData('stocks', { showLoader });
-            await delay(100);
-            const shareholdings = await this.getTableData('shareholdings', { showLoader });
-            await delay(100);
-            const loans = await this.getTableData('loans', { showLoader });
-            await delay(100);
-            const cards = await this.getTableData('cards', { showLoader });
+            const [properties, policies, assets, banking, stocks, shareholdings, loans, cards] = await Promise.all(
+                ['properties', 'policies', 'assets', 'banking_details', 'stocks', 'shareholdings', 'loans', 'cards']
+                    .map(t => this.getTableData(t, { showLoader })));
 
             // Filter by name match (case insensitive)
             const normalizedName = (memberName || '').toLowerCase().trim();
@@ -2955,7 +2490,7 @@ class DataManager {
                 );
             });
 
-            console.log('🔗 Linked data found:', {
+            log('🔗 Linked data found:', {
                 properties: linkedData.properties.length,
                 policies: linkedData.policies.length,
                 assets: linkedData.assets.length,
@@ -2974,160 +2509,29 @@ class DataManager {
     }
 
     // NEW: Format currency helper
-    formatCurrency(value) {
-        if (!value || isNaN(value)) return '0';
-        const num = parseFloat(value);
-        if (num >= 10000000) return (num / 10000000).toFixed(2) + ' Cr';
-        if (num >= 100000) return (num / 100000).toFixed(2) + ' Lakh';
-        if (num >= 1000) return (num / 1000).toFixed(2) + 'K';
-        return num.toFixed(2);
-    }
 
     // NEW: Render linked data sections
-    renderLinkedDataSections(linkedData, memberName) {
-        console.log('🎨 Rendering linked data sections for:', memberName, linkedData);
-        const sections = [];
-
-        // Count total items for debugging
-        const counts = {
-            properties: linkedData.properties?.length || 0,
-            policies: linkedData.policies?.length || 0,
-            assets: linkedData.assets?.length || 0,
-            banking: linkedData.banking?.length || 0,
-            loans: linkedData.loans?.length || 0,
-            cards: linkedData.cards?.length || 0
-        };
-        console.log('📊 Linked data counts:', counts);
-
-        // Properties Section
-        if (linkedData.properties && linkedData.properties.length > 0) {
-            const totalValue = linkedData.properties.reduce((sum, p) => sum + (parseFloat(p.property_value) || 0), 0);
-            sections.push(`
-                <div class="details-section linked-section">
-                    <h4>🏦 Properties (${linkedData.properties.length})</h4>
-                    <div class="linked-items">
-                        ${linkedData.properties.map(p => `
-                            <div class="linked-item" onclick="app.viewRecordByType('properties', '${p.id}')" style="cursor: pointer;">
-                                <div class="linked-item-header">
-                                    <span class="linked-item-title">${p.name || 'Unnamed Property'}</span>
-                                    <span class="linked-item-badge">${p.property_type || 'Property'}</span>
-                                </div>
-                                <div class="linked-item-details">
-                                    ${p.property_address ? `<span class="linked-item-location">📍 ${p.property_address}</span>` : ''}
-                                    ${p.property_value ? `<span class="linked-item-value">₹${this.formatCurrency(p.property_value)}</span>` : ''}
-                                    ${p.loan_on_property ? '<span class="linked-item-status loan">🏦 Loan Active</span>' : ''}
-                                </div>
-                            </div>
-                        `).join('')}
-                    </div>
-                    ${totalValue > 0 ? `<div class="linked-section-total">Total Value: ₹${this.formatCurrency(totalValue)}</div>` : ''}
-                </div>
-            `);
-        }
-
-        // Loans Section
-        if (linkedData.loans && linkedData.loans.length > 0) {
-            const totalLoanAmount = linkedData.loans.reduce((sum, l) => sum + (parseFloat(l.loan_amount) || 0), 0);
-            sections.push(`
-                <div class="details-section linked-section">
-                    <h4>💰 Loans (${linkedData.loans.length})</h4>
-                    <div class="linked-items">
-                        ${linkedData.loans.map(l => `
-                            <div class="linked-item" onclick="app.viewRecordByType('loans', '${l.id}')" style="cursor: pointer;">
-                                <div class="linked-item-header">
-                                    <span class="linked-item-title">${l.name || 'Loan'}</span>
-                                    <span class="linked-item-badge ${l.loan_status?.toLowerCase()}">${l.loan_status || 'Active'}</span>
-                                </div>
-                                <div class="linked-item-details">
-                                    ${l.borrower_name ? `<span class="linked-item-borrower">👤 ${l.borrower_name}</span>` : ''}
-                                    ${l.lender_name ? `<span class="linked-item-lender">🏦 ${l.lender_name}</span>` : ''}
-                                    ${l.loan_amount ? `<span class="linked-item-amount">₹${this.formatCurrency(l.loan_amount)}</span>` : ''}
-                                    ${l.interest_rate ? `<span class="linked-item-rate">📊 ${l.interest_rate}%</span>` : ''}
-                                    ${l.emi_amount ? `<span class="linked-item-emi">💸 EMI: ₹${this.formatCurrency(l.emi_amount)}</span>` : ''}
-                                    ${l.loan_end_date ? `<span class="linked-item-maturity">Ends: ${new Date(l.loan_end_date).toLocaleDateString()}</span>` : ''}
-                                </div>
-                            </div>
-                        `).join('')}
-                    </div>
-                    ${totalLoanAmount > 0 ? `<div class="linked-section-total">Total Loan Amount: ₹${this.formatCurrency(totalLoanAmount)}</div>` : ''}
-                </div>
-            `);
-        }
-
-        // Cards Section
-        if (linkedData.cards && linkedData.cards.length > 0) {
-            sections.push(`
-                <div class="details-section linked-section">
-                    <h4>💳 Cards (${linkedData.cards.length})</h4>
-                    <div class="linked-items">
-                        ${linkedData.cards.map(c => `
-                            <div class="linked-item" onclick="app.viewRecordByType('cards', '${c.id}')" style="cursor: pointer;">
-                                <div class="linked-item-header">
-                                    <span class="linked-item-title">${c.card_type || 'Card'} - ${c.card_network || 'Unknown'}</span>
-                                    <span class="linked-item-badge ${c.status?.toLowerCase()}">${c.status || 'Active'}</span>
-                                </div>
-                                <div class="linked-item-details">
-                                    ${c.bank_name ? `<span class="linked-item-bank">🏦 ${c.bank_name}</span>` : ''}
-                                    ${c.card_holder_name ? `<span class="linked-item-holder">👤 ${c.card_holder_name}</span>` : ''}
-                                    ${c.card_number ? `<span class="linked-item-number">🔢 ${c.card_number}</span>` : ''}
-                                    ${c.expiry_date ? `<span class="linked-item-expiry">📅 Exp: ${new Date(c.expiry_date).toLocaleDateString()}</span>` : ''}
-                                    ${c.daily_limit ? `<span class="linked-item-limit">💳 Limit: ₹${this.formatCurrency(c.daily_limit)}</span>` : ''}
-                                </div>
-                            </div>
-                        `).join('')}
-                    </div>
-                </div>
-            `);
-        }
-
-        // Summary section if any linked data exists
-        const totalItems = Object.values(linkedData).reduce((sum, arr) => sum + (arr?.length || 0), 0);
-        if (totalItems > 0) {
-            sections.unshift(`
-                <div class="details-section summary-section-highlight">
-                    <h4>📊 Assets Summary</h4>
-                    <div class="summary-grid">
-                        ${linkedData.properties.length ? `<div class="summary-stat clickable" onclick="app.closeFamilyDetailsModal(); app.showSectionWithMemberFilter('properties', '${memberName}')" style="cursor: pointer;" title="View ${memberName}'s Properties"><span class="stat-count">${linkedData.properties.length}</span><span class="stat-label">Properties</span></div>` : ''}
-                        ${linkedData.policies.length ? `<div class="summary-stat clickable" onclick="app.closeFamilyDetailsModal(); app.showSectionWithMemberFilter('policies', '${memberName}')" style="cursor: pointer;" title="View ${memberName}'s Policies"><span class="stat-count">${linkedData.policies.length}</span><span class="stat-label">Policies</span></div>` : ''}
-                        ${linkedData.assets.length ? `<div class="summary-stat clickable" onclick="app.closeFamilyDetailsModal(); app.showSectionWithMemberFilter('assets', '${memberName}')" style="cursor: pointer;" title="View ${memberName}'s Assets"><span class="stat-count">${linkedData.assets.length}</span><span class="stat-label">Assets</span></div>` : ''}
-                        ${linkedData.banking.length ? `<div class="summary-stat clickable" onclick="app.closeFamilyDetailsModal(); app.showSectionWithMemberFilter('banking_details', '${memberName}')" style="cursor: pointer;" title="View ${memberName}'s Bank Accounts"><span class="stat-count">${linkedData.banking.length}</span><span class="stat-label">Bank Accounts</span></div>` : ''}
-                        ${linkedData.stocks.length ? `<div class="summary-stat clickable" onclick="app.closeFamilyDetailsModal(); app.showSectionWithMemberFilter('stocks', '${memberName}')" style="cursor: pointer;" title="View ${memberName}'s Investments"><span class="stat-count">${linkedData.stocks.length}</span><span class="stat-label">Investments</span></div>` : ''}
-                        ${linkedData.shareholdings.length ? `<div class="summary-stat clickable" onclick="app.closeFamilyDetailsModal(); app.showSectionWithMemberFilter('shareholdings', '${memberName}')" style="cursor: pointer;" title="View ${memberName}'s Shareholdings"><span class="stat-count">${linkedData.shareholdings.length}</span><span class="stat-label">Shareholdings</span></div>` : ''}
-                        ${linkedData.loans.length ? `<div class="summary-stat clickable" onclick="app.closeFamilyDetailsModal(); app.showSectionWithMemberFilter('loans', '${memberName}')" style="cursor: pointer;" title="View ${memberName}'s Loans"><span class="stat-count">${linkedData.loans.length}</span><span class="stat-label">Loans</span></div>` : ''}
-                        ${linkedData.cards.length ? `<div class="summary-stat clickable" onclick="app.closeFamilyDetailsModal(); app.showSectionWithMemberFilter('cards', '${memberName}')" style="cursor: pointer;" title="View ${memberName}'s Cards"><span class="stat-count">${linkedData.cards.length}</span><span class="stat-label">Cards</span></div>` : ''}
-                    </div>
-                </div>
-            `);
-        } else {
-            sections.push(`
-                <div class="details-section no-linked-data">
-                    <div class="no-data-message">
-                        <span class="no-data-icon">📭</span>
-                        <p>No properties, policies, or assets linked to this person yet.</p>
-                        <small>Add records with this person's name to see them here.</small>
-                    </div>
-                </div>
-            `);
-        }
-
-        console.log('✅ Generated sections count:', sections.length);
-        const html = sections.join('');
-        console.log('📝 Generated HTML length:', html.length);
-        return html;
+    renderLinkedDataSections(linked) {
+        const map = { properties: 'properties', policies: 'policies', assets: 'assets', banking: 'banking_details', stocks: 'stocks', shareholdings: 'shareholdings', loans: 'loans', cards: 'cards' };
+        const amount = (t, r) => ({
+            properties: () => money(r.property_value), assets: () => money(toNum(r.current_value) ?? toNum(r.purchase_price)),
+            stocks: () => money(this._stockCalc(r).currentValue), shareholdings: () => money(r.current_value), loans: () => money(r.loan_amount),
+            policies: () => money(toNum(r.death_sum_assured) ?? toNum(r.sum_insured)), banking_details: () => masked(r.account_number), cards: () => masked(r.card_number),
+        }[t] || (() => ''))();
+        const rows = Object.entries(map).flatMap(([k, t]) => (linked[k] || []).map(r =>
+            `<button type="button" class="linked-row" data-open="${t}:${esc(r.id)}"><span class="linked-kind">${esc(this.tables[t].name)}</span><span class="linked-title">${esc(this.recordTitle(t, r))}</span><span class="list-meta">${amount(t, r)}</span></button>`));
+        return rows.length ? rows.join('') : '<div class="list-empty">Nothing linked</div>';
     }
 
     // Helper: Show section with member filter (for inline onclick handlers)
     showSectionWithMemberFilter(sectionName, memberName) {
-        console.log('📌 Showing section with member filter:', sectionName, memberName);
+        log('📌 Showing section with member filter:', sectionName, memberName);
         this.showSection(sectionName, { memberFilter: memberName });
     }
 
     // NEW: View record by type (helper for linked items)
     viewRecordByType(tableName, recordId) {
-        alert(`Clicked: ${tableName} ID: ${recordId}`); // Debug alert
-        console.log('👁️ Viewing record:', tableName, recordId);
-        this.showSection(tableName);
-        setTimeout(() => this.viewRecord(recordId), 100);
+        return this.openRecord(tableName, recordId);
     }
 
     // NEW: Calculate Age
@@ -3145,56 +2549,30 @@ class DataManager {
     }
 
     // NEW: Get Family Member Icon
-    getFamilyMemberIcon(relationship, gender) {
-        const icons = {
-            'self': gender === 'female' ? '👩' : '👨',
-            'father': '👨',
-            'mother': '👩',
-            'spouse': gender === 'female' ? '👩' : '👨',
-            'son': '👦',
-            'daughter': '👧',
-            'brother': '👨',
-            'sister': '👩',
-            'grandfather': '👴',
-            'grandmother': '👵'
-        };
-
-        return icons[relationship.toLowerCase()] || (gender === 'female' ? '👩' : '👨');
-    }
 
     // NEW: Add Self to Family
-    addSelfToFamily() {
-        console.log('👤 Adding self to family...');
-        this.showSection('family_members');
-        setTimeout(() => {
-            this.showRecordForm();
-            // Pre-fill relationship as "Self"
-            setTimeout(() => {
-                const relationshipField = document.getElementById('relationship');
-                if (relationshipField) {
-                    relationshipField.value = 'Self';
-                }
-            }, 200);
-        }, 100);
+    async addSelfToFamily() {
+        this.currentTable = 'family_members';
+        await this.showRecordForm();
+        const rel = document.getElementById('relationship');
+        if (rel) rel.value = 'Self';
     }
 
     // NEW: Add Family Member
     addFamilyMember() {
-        console.log('👨‍👩‍👧‍👦 Adding family member...');
-        this.showSection('family_members');
-        setTimeout(() => this.showRecordForm(), 100);
+        this.currentTable = 'family_members';
+        return this.showRecordForm();
     }
 
     // NEW: View Family Member
     viewFamilyMember(memberId) {
-        this.showSection('family_members');
-        setTimeout(() => this.viewRecord(memberId), 100);
+        return this.viewRecord(memberId, 'family_members');
     }
 
     // NEW: Edit Family Member  
     editFamilyMember(memberId) {
-        this.showSection('family_members');
-        setTimeout(() => this.editRecord(memberId), 100);
+        this.currentTable = 'family_members';
+        return this.showRecordForm(memberId);
     }
 
     async deleteFamilyMember(memberId) {
@@ -3221,19 +2599,33 @@ class DataManager {
         let totalRecords = 0;
     }
 
-    async getTableData(tableName, { showLoader = true } = {}) {
-        if (!window.dashboardAuth?.token) {
-            return [];
-        }
+    // Reads go through a 30 s cache so screens paint instantly; any write (apiRequest non-GET) clears it.
+    async getTableData(tableName, { showLoader = false, fresh = false } = {}) {
+        if (!window.dashboardAuth?.token) return [];
+        this._tableCache = this._tableCache || new Map();
+        const hit = this._tableCache.get(tableName);
+        if (!fresh && hit && Date.now() - hit.ts < 30000) return hit.promise;
+        const promise = this.fetchAllRows(tableName, showLoader);
+        this._tableCache.set(tableName, { ts: Date.now(), promise });
         try {
-            // Files table uses different endpoint (/files instead of /api/files)
-            const endpoint = tableName === 'files' ? '/files' : `/api/${tableName}?limit=500`;
-            const result = await this.apiRequest(endpoint, 'GET', null, { showLoader });
-            return result.data || result.files || [];
+            return await promise;
         } catch (error) {
-            console.error(`Error loading ${tableName} from database:`, error);
+            this._tableCache.delete(tableName);
+            console.error(`Error loading ${tableName}:`, error);
             return [];
         }
+    }
+
+    // The API returns at most 500 rows a page: read the rest in parallel. A row added meanwhile can shift a page, so ids are de-duplicated.
+    async fetchAllRows(tableName, showLoader) {
+        const get = (url) => this.apiRequest(url, 'GET', null, { showLoader });
+        if (tableName === 'files') return get('/files').then(r => r.data || r.files || []);
+        const url = `/api/${tableName}?limit=500`;
+        const first = await get(url);
+        const pages = first.pagination?.totalPages || 1;
+        if (pages < 2) return first.data || [];
+        const more = await Promise.all(Array.from({ length: pages - 1 }, (_, i) => get(`${url}&page=${i + 2}`)));
+        return [...new Map([first, ...more].flatMap(r => r.data || []).map(r => [r.id, r])).values()];
     }
 
     async fetchDashboardStats({ force = false } = {}) {
@@ -3268,7 +2660,7 @@ class DataManager {
     }
 
     saveTableData(tableName, data) {
-        console.log('saveTableData is deprecated - data is now saved to PostgreSQL automatically');
+        log('saveTableData is deprecated - data is now saved to PostgreSQL automatically');
         return true;
     }
 
@@ -3284,6 +2676,12 @@ class DataManager {
                     countElement.textContent = stats[tableName];
                 }
             });
+
+            this.refreshDueBadge();
+
+            // Sidebar Reminders count = what's still to do, not every row ever.
+            const remindersCount = document.getElementById('reminders_count');
+            if (remindersCount && stats.activeReminders !== undefined) remindersCount.textContent = stats.activeReminders || '';
 
             // Files count & active reminders (welcome cards)
             const filesCountEl = document.getElementById('files_count');
@@ -3313,7 +2711,7 @@ class DataManager {
                 isExisting: true
             }));
 
-            console.log(`✅ Loaded ${recordFiles.length} existing files for record ${recordId}`);
+            log(`✅ Loaded ${recordFiles.length} existing files for record ${recordId}`);
         } catch (error) {
             console.error('❌ Error loading existing files:', error);
             this.uploadedFiles = [];
@@ -3321,65 +2719,53 @@ class DataManager {
     }
 
     async generateFormFields(fields, recordId) {
-        const formFields = document.getElementById('formFields');
-        if (!formFields) return;
-
-        let record = {};
-        if (recordId) {
-            const data = await this.getTableData(this.currentTable);
-            record = data.find(r => r.id == recordId) || {};
-        }
-
-        formFields.innerHTML = fields.map(field => {
-            let value = record[field.name] || '';
-
-            // Handle datetime-local format
-            if (field.type === 'datetime-local' && value) {
-                const date = new Date(value);
-                value = date.toISOString().slice(0, 16);
+        const box = document.getElementById('formFields');
+        if (!box) return;
+        const tableName = this.currentTable;
+        const record = recordId ? (await this.findRecord(tableName, recordId)) || {} : {};
+        const byName = Object.fromEntries(fields.map(f => [f.name, f]));
+        const groups = this.fieldGroups(tableName);
+        const titled = groups.length > 1;
+        box.innerHTML = groups.map(([title, names, opts], gi) => {
+            const gid = `g${gi}`;
+            const present = names.filter(n => byName[n]);
+            let head = '';
+            if (titled && title) {
+                if (opts.collapsed) {
+                    // Optional group: closed until opened, or open when the record already has values in it.
+                    const open = present.some(n => !isBlank(record[n]));
+                    head = `<button type="button" class="form-section form-section-toggle" data-group="${gid}" data-toggle-group="${gid}" aria-expanded="${open}">${esc(title)}${icon('chevron-down')}</button>`;
+                    return head + present.map(n => this.formGroup(tableName, byName[n], record, gid, !open)).join('');
+                }
+                const when = opts.when ? ` data-when="${opts.when[0]}=${opts.when[1]}"` : '';
+                head = `<div class="form-section" data-group="${gid}"${when}>${esc(title)}</div>`;
             }
-
-            return `
-                            <div class="form-group">
-                                <label for="${field.name}" class="form-label">
-                                    ${field.label}
-                                    ${field.required ? '<span class="required">*</span>' : ''}
-                                </label>
-                                ${this.generateFieldInput(field, value)}
-                                ${field.type === 'password' ? '<small class="field-hint">Password will be encrypted when saved</small>' : ''}
-                            </div>
-                            `;
+            return head + present.map(n => this.formGroup(tableName, byName[n], record, gid)).join('');
         }).join('');
-
-        // Update file upload section
-        this.updateFileUploadSection();
-
-        setTimeout(() => {
-            this.populateFamilyMemberSelect(record?.family_member_id || '');
-        }, 0);
+        if (!recordId && tableName === 'income_sheet') {
+            const d = document.getElementById('entry_date');
+            if (d && !d.value) { const t = new Date(); d.value = `${t.getFullYear()}-${String(t.getMonth() + 1).padStart(2, '0')}-${String(t.getDate()).padStart(2, '0')}`; }
+            // A new entry belongs to the account on screen, or it would vanish from the page it was added on.
+            const { account } = this.cashPick(), n = document.getElementById('notes');
+            if (n && !n.value && account && account.name !== NO_ACCOUNT) n.value = `${account.card ? 'Card' : 'Account'}: ${account.name}`;
+        }
+        window.refreshIcons?.();
+        this.applyFormConditions();
+        await this.populateFamilyMemberSelect();
     }
 
-    async populateFamilyMemberSelect(selectedValue) {
-        const select = document.getElementById('family_member_id');
-        if (!select) return;
-
-        let members = [];
-        try {
-            members = await this.getTableData('family_members');
-        } catch (e) {
-            members = [];
-        }
-
-        const options = [
-            '<option value="">Unlinked / Other</option>',
-            ...(members || []).map(m => {
-                const rel = m.relationship ? ` (${m.relationship})` : '';
-                return `<option value="${m.id}">${m.name || 'Unnamed'}${rel}</option>`;
-            })
-        ].join('');
-
-        select.innerHTML = options;
-        select.value = selectedValue || '';
+    async populateFamilyMemberSelect() {
+        const selects = document.querySelectorAll('#formFields select[data-family-select]');
+        if (!selects.length) return;
+        const members = await this.getTableData('family_members');
+        const self = this.currentTable === 'family_members' ? String(this.editingRecord || '') : '';
+        selects.forEach(sel => {
+            const current = sel.dataset.value || '';
+            sel.innerHTML = '<option value="">—</option>' + (members || [])
+                .filter(m => String(m.id) !== self)
+                .map(m => `<option value="${esc(m.id)}">${esc(m.name || 'Unnamed')}${m.relationship ? ` (${esc(m.relationship)})` : ''}</option>`).join('');
+            sel.value = current;
+        });
     }
 
     updateFileUploadSection() {
@@ -3390,274 +2776,109 @@ class DataManager {
     }
 
     generateFieldInput(field, value) {
-        const commonAttrs = `
-                            id="${field.name}"
-                            name="${field.name}"
-                            class="form-input"
-                            ${field.required ? 'required' : ''}
-                            `;
-
+        const common = `id="${field.name}" name="${field.name}" class="form-input"${field.required ? ' required' : ''}`;
+        const v = esc(value);
         switch (field.type) {
             case 'family_member_select':
-                return `<select ${commonAttrs}><option value="">Unlinked / Other</option></select>`;
+                return `<select ${common} data-family-select data-value="${v}"><option value="">—</option></select>`;
             case 'textarea':
-                return `<textarea ${commonAttrs} rows="3">${value}</textarea>`;
-
-            case 'select':
-                const options = field.options.map(option =>
-                    `<option value="${option}" ${value === option ? 'selected' : ''}>${option}</option>`
-                ).join('');
-                return `<select ${commonAttrs}><option value="">Select ${field.label}</option>${options}</select>`;
-
+                return `<textarea ${common} rows="3">${v}</textarea>`;
+            case 'select': {
+                const list = (field.options || []).map(o => typeof o === 'object' ? o : { value: o, label: o });
+                // Keep a stored value that isn't in the list, so saving an edit never wipes it.
+                if (!isBlank(value) && !list.some(o => String(o.value).toLowerCase() === String(value).toLowerCase())) list.push({ value, label: value });
+                const option = (o) => `<option value="${esc(o.value)}"${String(value).toLowerCase() === String(o.value).toLowerCase() ? ' selected' : ''}>${esc(o.label)}</option>`;
+                const opts = list.filter(o => !o.group).map(option).join('')
+                    + [...new Set(list.map(o => o.group).filter(Boolean))].map(g => `<optgroup label="${esc(g)}">${list.filter(o => o.group === g).map(option).join('')}</optgroup>`).join('');
+                const fam = field.name === 'family_member_id' ? ` data-family-select data-value="${v}"` : '';
+                return `<select ${common}${fam}><option value="">—</option>${opts}</select>`;
+            }
             case 'number':
-                return `<input type="number" ${commonAttrs} value="${value}" ${field.step ? `step="${field.step}"` : ''}>`;
-
-            case 'date':
-                return `<input type="date" ${commonAttrs} value="${value}">`;
-
-            case 'datetime-local':
-                return `<input type="datetime-local" ${commonAttrs} value="${value}">`;
-
+                return `<input type="number" ${common} value="${v}" inputmode="decimal"${field.step ? ` step="${field.step}"` : ''}${field.min != null ? ` min="${field.min}"` : ''}${field.max != null ? ` max="${field.max}"` : ''}>`;
             case 'file':
-                const accept = field.accept || '*';
-                const multiple = field.multiple ? 'multiple' : '';
-                return `
-                    <div class="file-upload-wrapper">
-                        <input type="file" ${commonAttrs} accept="${accept}" ${multiple} 
-                               onchange="window.app.handleFileSelect(this, '${field.name}')">
-                        <div class="file-list" id="file-list-${field.name}"></div>
-                    </div>
-                `;
-
+                return `<div class="file-upload-wrapper"><input type="file" ${common} accept="${esc(field.accept || '*')}"${field.multiple ? ' multiple' : ''} onchange="window.app.handleFileSelect(this, '${field.name}')"><div class="file-list" id="file-list-${field.name}"></div></div>`;
             default:
-                return `<input type="${field.type}" ${commonAttrs} value="${value}">`;
+                return `<input type="${field.type}" ${common} value="${v}"${field.placeholder ? ` placeholder="${esc(field.placeholder)}"` : ''}${field.type === 'password' ? ' autocomplete="new-password"' : ''}>`;
         }
     }
 
     // Show record form modal (add or edit)
     async showRecordForm(recordId = null) {
-        const modalTitle = document.getElementById('modalTitle');
-        const form = document.getElementById('recordForm');
-
-        if (recordId) {
-            this.editingRecord = recordId;
-            this.isEditMode = true;
-            if (modalTitle) modalTitle.textContent = 'Edit Record';
-            await this.loadRecordIntoForm(recordId);
-        } else {
-            this.editingRecord = null;
-            this.isEditMode = false;
-            if (modalTitle) modalTitle.textContent = 'Add New Record';
-            if (form) form.reset();
-            await this.generateFormFields(this.tables[this.currentTable].fields);
-            this.showModal();
+        const tableName = this.currentTable;
+        const table = this.tables[tableName];
+        if (!table) return;
+        if (recordId && isStatement(tableName, await this.findRecord(tableName, recordId))) return this.viewRecord(recordId);
+        const noun = VIEW[tableName]?.noun || 'record';
+        this.editingRecord = recordId;
+        this.isEditMode = !!recordId;
+        document.getElementById('modalTitle').textContent = recordId ? `Edit ${noun}` : `New ${noun}`;
+        document.getElementById('saveBtnText').textContent = recordId ? 'Save' : `Add ${noun}`;
+        document.getElementById('modalHeaderActions').innerHTML = '';
+        document.getElementById('recordForm')?.reset();
+        await this.generateFormFields(table.fields, recordId);
+        if (tableName === 'reminders' && recordId) {
+            const fileField = table.fields.find(f => f.type === 'file');
+            if (fileField) await this.loadReminderFiles(recordId, fileField.name);
         }
+        this.showModal();
     }
 
     // Load record data into form for editing
-    async loadRecordIntoForm(recordId) {
-        const table = this.tables[this.currentTable];
-        if (!table) return;
-
-        // Find the record in filteredData
-        const record = this.filteredData.find(r => r.id == recordId);
-        if (!record) {
-            console.error('Record not found:', recordId);
-            return;
-        }
-
-        // Generate form fields with record data (now async)
-        await this.generateFormFields(table.fields, recordId);
-
-        // Load existing files if this is a reminder
-        if (this.currentTable === 'reminders') {
-            const fileField = table.fields.find(f => f.type === 'file');
-            if (fileField) {
-                await this.loadReminderFiles(recordId, fileField.name);
-            }
-        }
-
-        // Show the modal
-        this.showModal();
+    loadRecordIntoForm(recordId) {
+        return this.showRecordForm(recordId);
     }
 
     // View record details
     // View record details in a beautiful card-style display
-    async viewRecord(recordId) {
-        const table = this.tables[this.currentTable];
+    // A record opens as a right-hand sheet: title, key facts, grouped fields, files, linked records.
+    // A record opens as a right-hand sheet: title, key facts, grouped fields, files, linked records.
+    async viewRecord(recordId, tableName = this.currentTable) {
+        const table = this.tables[tableName];
         if (!table) return;
+        const record = await this.findRecord(tableName, recordId);
+        if (!record) { this.showToast('Record not found', 'error'); return; }
+        this.currentTable = tableName;
+        this._viewing = { table: tableName, id: record.id };
+        this._secrets = new Map();
+        if (!this._familyMembers?.length) this._familyMembers = await this.getTableData('family_members');
 
-        // Find the record in filteredData
-        const record = this.filteredData.find(r => r.id == recordId);
-        if (!record) {
-            console.error('Record not found:', recordId);
-            return;
-        }
+        const title = this.recordTitle(tableName, record);
+        const groups = this.fieldGroups(tableName).map(([name, names]) => {
+            const rows = names.map(n => this.sheetRow(tableName, n, record, title)).join('');
+            return rows ? `${name ? `<h4 class="sheet-section-title">${esc(name)}</h4>` : ''}<dl class="kv">${rows}</dl>` : '';
+        }).join('');
+        const edited = record.updated_at && record.updated_at !== record.created_at ? `Edited ${timeAgo(record.updated_at)}` : '';
+        const meta = [record.created_at && `Added ${fmtDate(record.created_at, { year: 'always' })}`, edited].filter(Boolean).join(' · ');
 
-        // Get linked family member name if present
-        let linkedMemberName = '';
-        if (record.family_member_id) {
-            try {
-                const members = await this.getTableData('family_members');
-                const member = members.find(m => m.id == record.family_member_id);
-                if (member) linkedMemberName = member.name;
-            } catch (e) {
-                // ignore
-            }
-        }
+        document.getElementById('modalTitle').innerHTML = `${LEAD[tableName]?.(record) || ''}<span class="modal-title-text">${esc(title)}</span>${VIEW[tableName]?.badge ? `<span class="tag c-slate">${esc(VIEW[tableName].badge(record))}</span>` : ''}`;
+        document.getElementById('modalHeaderActions').innerHTML = isStatement(tableName, record) ? '' :
+            `<button type="button" class="btn btn-secondary btn-sm" data-sheet="edit">Edit</button>`
+            + `<button type="button" class="icon-btn danger" data-sheet="delete" aria-label="Delete ${esc(title)}">${icon('trash-2')}</button>`;
+        document.getElementById('formFields').innerHTML = `
+            ${this.sheetFacts(tableName, record)}
+            ${groups || '<p class="list-empty">No details</p>'}
+            ${tableName === 'family_members' ? '<h4 class="sheet-section-title">Linked</h4><div id="sheetLinked"><div class="list-empty">Loading…</div></div>' : ''}
+            <h4 class="sheet-section-title">Files</h4><div id="sheetFiles"><div class="list-empty">Loading…</div></div>
+            ${meta ? `<p class="sheet-meta">${esc(meta)}</p>` : ''}`;
 
-        // Build a beautiful view card
-        const viewContent = `
-            <div class="record-view-card">
-                <div class="record-view-header">
-                    <div class="record-view-icon">${table.icon}</div>
-                    <div class="record-view-title">
-                        <h2>${record.name || record.business_name || record.holder_name || 'Record Details'}</h2>
-                        <span class="record-view-type">${table.name}</span>
-                    </div>
-                    <div class="record-view-actions">
-                        <button class="btn btn-secondary" onclick="app.closeModal()">Close</button>
-                        <button class="btn btn-primary" onclick="app.editRecord('${recordId}')">Edit</button>
-                    </div>
-                </div>
-                
-                ${linkedMemberName ? `
-                <div class="record-view-section linked-person">
-                    <span class="linked-badge">👤 Linked to: ${linkedMemberName}</span>
-                </div>
-                ` : ''}
-                
-                <div class="record-view-sections">
-                    ${this.renderViewSections(record, table.fields)}
-                    ${this.currentTable === 'reminders' && record.files && record.files.length > 0 ? this.renderReminderFiles(record.files) : ''}
-                </div>
-                
-                <div class="record-view-meta">
-                    <span>ID: ${record.id}</span>
-                    <span>Created: ${record.created_at ? new Date(record.created_at).toLocaleString() : 'N/A'}</span>
-                    ${record.updated_at ? `<span>Updated: ${new Date(record.updated_at).toLocaleString()}</span>` : ''}
-                </div>
-            </div>
-        `;
-
-        // Inject the view into the modal
-        const modalOverlay = document.getElementById('modalOverlay');
-        const modalContent = modalOverlay?.querySelector('.modal-content');
-        const formFields = document.getElementById('formFields');
-        const modalTitle = document.getElementById('modalTitle');
-
-        if (modalTitle) modalTitle.textContent = 'View Record';
-        if (formFields) formFields.innerHTML = viewContent;
-        if (modalOverlay) {
-            modalOverlay.style.display = 'flex';
-            modalOverlay.classList.add('show');
-            document.body.classList.add('modal-open');
+        const overlay = document.getElementById('modalOverlay');
+        this.pushLayer(overlay);
+        overlay.classList.add('is-viewing', 'show');
+        overlay.style.display = 'flex';
+        document.body.classList.add('modal-open');
+        if (this.currentSection === tableName) history.replaceState(null, '', `#/${tableName}/${record.id}`);
+        window.refreshIcons?.();
+        document.getElementById('modalClose')?.focus();
+        this.loadSheetFiles(tableName, record);
+        if (tableName === 'family_members') {
+            const linked = await this.fetchLinkedMemberData(record.id, record.name, { showLoader: false });
+            const box = document.getElementById('sheetLinked');
+            if (box && this._viewing?.id === record.id) { box.innerHTML = this.renderLinkedDataSections(linked); }
         }
     }
 
     // Render view sections for different field groups
-    renderViewSections(record, fields) {
-        // Group fields by category
-        const basicFields = ['name', 'holder_name', 'business_name', 'borrower_name', 'lender_name', 'insured_person_name', 'account_holder', 'property_holder_name', 'owner_user', 'owner_name'];
-        const financialFields = ['value', 'current_value', 'purchase_price', 'loan_amount', 'emi_amount', 'premium_amount', 'total_premium_amount', 'sum_insured', 'death_sum_assured', 'shareholding_percent', 'equity_shares', 'annual_revenue', 'interest_rate'];
-        const dateFields = ['date_of_birth', 'purchase_date', 'policy_start_date', 'policy_last_payment_date', 'date_of_maturity', 'loan_start_date', 'loan_end_date', 'established_date', 'insurance_expiry_date', 'warranty_expiry_date'];
-        const contactFields = ['email', 'phone', 'contact_number', 'mail_id', 'contact_person'];
-        const addressFields = ['address', 'property_address', 'business_address', 'current_address', 'permanent_address'];
-        const statusFields = ['status', 'loan_status', 'policy_status', 'maturity_status', 'registration_status', 'condition'];
-        const idFields = ['aadhar', 'pan_number', 'gst_number', 'registration_number', 'policy_number', 'account_number', 'ifsc_code'];
 
-        const sections = [];
-
-        // Basic Info Section
-        const basicData = fields.filter(f => basicFields.some(bf => f.name.toLowerCase().includes(bf.replace('_name', '').toLowerCase())) || f.name === 'name')
-            .filter(f => record[f.name]);
-        if (basicData.length > 0) {
-            sections.push(this.createViewSection('Basic Information', basicData, record, '📋'));
-        }
-
-        // Financial Section
-        const financialData = fields.filter(f => financialFields.some(ff => f.name.toLowerCase().includes(ff.toLowerCase())))
-            .filter(f => record[f.name] != null && record[f.name] !== '');
-        if (financialData.length > 0) {
-            sections.push(this.createViewSection('Financial Details', financialData, record, '💰'));
-        }
-
-        // Contact Section
-        const contactData = fields.filter(f => contactFields.some(cf => f.name.toLowerCase().includes(cf.toLowerCase())))
-            .filter(f => record[f.name]);
-        if (contactData.length > 0) {
-            sections.push(this.createViewSection('Contact Information', contactData, record, '📞'));
-        }
-
-        // Address Section
-        const addressData = fields.filter(f => addressFields.some(af => f.name.toLowerCase().includes(af.toLowerCase())))
-            .filter(f => record[f.name]);
-        if (addressData.length > 0) {
-            sections.push(this.createViewSection('Address Details', addressData, record, '📍'));
-        }
-
-        // ID/Documents Section
-        const idData = fields.filter(f => idFields.some(idf => f.name.toLowerCase().includes(idf.toLowerCase())))
-            .filter(f => record[f.name]);
-        if (idData.length > 0) {
-            sections.push(this.createViewSection('ID & Documents', idData, record, '📄'));
-        }
-
-        // Status Section
-        const statusData = fields.filter(f => statusFields.some(sf => f.name.toLowerCase().includes(sf.toLowerCase())))
-            .filter(f => record[f.name]);
-        if (statusData.length > 0) {
-            sections.push(this.createViewSection('Status', statusData, record, '✓'));
-        }
-
-        // Dates Section
-        const dateData = fields.filter(f => dateFields.some(df => f.name.toLowerCase().includes(df.toLowerCase())) || f.type === 'date')
-            .filter(f => record[f.name]);
-        if (dateData.length > 0) {
-            sections.push(this.createViewSection('Important Dates', dateData, record, '📅'));
-        }
-
-        // Other/Remaining fields
-        const usedFields = [...basicData, ...financialData, ...contactData, ...addressData, ...idData, ...statusData, ...dateData].map(f => f.name);
-        const otherData = fields.filter(f => !usedFields.includes(f.name) && record[f.name] != null && record[f.name] !== '' && !['id', 'user_id', 'family_member_id', 'created_at', 'updated_at'].includes(f.name));
-        if (otherData.length > 0) {
-            sections.push(this.createViewSection('Additional Information', otherData, record, '📝'));
-        }
-
-        return sections.join('');
-    }
-
-    createViewSection(title, fields, record, icon) {
-        return `
-            <div class="record-view-section">
-                <h3><span class="section-icon">${icon}</span> ${title}</h3>
-                <div class="record-view-grid">
-                    ${fields.map(field => {
-            let value = record[field.name];
-            let displayValue = value || '-';
-
-            // Format based on type
-            if (field.type === 'date' && value) {
-                displayValue = new Date(value).toLocaleDateString();
-            } else if (field.type === 'datetime-local' && value) {
-                displayValue = new Date(value).toLocaleString();
-            } else if (typeof value === 'number' || field.step === '0.01') {
-                if (field.name.toLowerCase().includes('percent') || field.name.toLowerCase().includes('rate')) {
-                    displayValue = value + '%';
-                } else {
-                    displayValue = '₹' + Number(value).toLocaleString('en-IN');
-                }
-            } else if (field.type === 'textarea') {
-                displayValue = value ? value.replace(/\n/g, '<br>') : '-';
-                return `<div class="record-view-item full-width"><span class="label">${field.label}</span><span class="value text-block">${displayValue}</span></div>`;
-            }
-
-            return `<div class="record-view-item"><span class="label">${field.label}</span><span class="value">${displayValue}</span></div>`;
-        }).join('')}
-                </div>
-            </div>
-        `;
-    }
 
     // Render attached files for reminders
     renderReminderFiles(files) {
@@ -3684,17 +2905,17 @@ class DataManager {
 
     // Edit record
     editRecord(recordId) {
-        console.log('✏️ Editing record:', recordId);
+        log('✏️ Editing record:', recordId);
         this.showRecordForm(recordId);
     }
 
     async saveRecord() {
-        console.log('💾 saveRecord() called - EDIT MODE:', this.editingRecord ? 'YES' : 'NO');
-        console.log('📝 Editing Record ID:', this.editingRecord);
-        console.log('📊 isEditMode:', this.isEditMode);
-        console.log('🔑 Auth token:', dashboardAuth?.token ? 'Available' : 'Not available');
-        console.log('🌐 API URL:', this.API_BASE_URL);
-        console.log('📋 Current table:', this.currentTable);
+        log('💾 saveRecord() called - EDIT MODE:', this.editingRecord ? 'YES' : 'NO');
+        log('📝 Editing Record ID:', this.editingRecord);
+        log('📊 isEditMode:', this.isEditMode);
+        log('🔑 Auth token:', dashboardAuth?.token ? 'Available' : 'Not available');
+        log('🌐 API URL:', this.API_BASE_URL);
+        log('📋 Current table:', this.currentTable);
 
         const form = document.getElementById('recordForm');
         if (!form) {
@@ -3723,24 +2944,24 @@ class DataManager {
             recordData[key] = value;
         }
 
-        console.log('📋 Raw form data keys:', Object.keys(recordData));
-        console.log('📋 Raw form data:', recordData);
+        log('📋 Raw form data keys:', Object.keys(recordData));
+        log('📋 Raw form data:', recordData);
 
         // FALLBACK: If FormData is empty, manually collect from inputs
         if (Object.keys(recordData).length === 0) {
             console.warn('⚠️ FormData empty, manually collecting fields...');
             const formFields = document.getElementById('formFields');
             if (formFields) {
-                console.log('🔍 formFields HTML:', formFields.innerHTML.substring(0, 500));
+                log('🔍 formFields HTML:', formFields.innerHTML.substring(0, 500));
                 const inputs = formFields.querySelectorAll('input, select, textarea');
-                console.log('🔍 Found inputs:', inputs.length);
+                log('🔍 Found inputs:', inputs.length);
                 inputs.forEach((input, i) => {
-                    console.log(`  Input ${i}: name="${input.name}", id="${input.id}", type="${input.type}", value="${input.value?.substring(0, 30)}"`);
+                    log(`  Input ${i}: name="${input.name}", id="${input.id}", type="${input.type}", value="${input.value?.substring(0, 30)}"`);
                     if (input.name) {
                         recordData[input.name] = input.value;
                     }
                 });
-                console.log('📋 Manually collected keys:', Object.keys(recordData));
+                log('📋 Manually collected keys:', Object.keys(recordData));
             } else {
                 console.error('❌ formFields element not found!');
             }
@@ -3759,14 +2980,12 @@ class DataManager {
             recordData.priority = recordData.priority.toLowerCase();
         }
 
-        // Remove empty values (except name)
         for (const key of Object.keys(recordData)) {
-            if (recordData[key] === '' && key !== 'name') {
-                delete recordData[key];
-            }
+            if (recordData[key] instanceof File) delete recordData[key];
+            else if (recordData[key] === '' && key !== 'name' && !this.editingRecord) delete recordData[key];
         }
 
-        console.log('📋 Final data to send:', recordData);
+        log('📋 Final data to send:', recordData);
 
         try {
             let result;
@@ -3774,17 +2993,17 @@ class DataManager {
 
             if (this.editingRecord) {
                 // Update existing record
-                console.log('🔄 Making PUT request to:', `${endpoint}/${this.editingRecord}`);
-                console.log('📦 Request data:', recordData);
+                log('🔄 Making PUT request to:', `${endpoint}/${this.editingRecord}`);
+                log('📦 Request data:', recordData);
                 result = await this.apiRequest(`${endpoint}/${this.editingRecord}`, 'PUT', recordData);
-                console.log('✅ Update successful:', result);
-                this.showToast('Record updated successfully', 'success');
+                log('✅ Update successful:', result);
+                this.showToast('Saved', 'success');
             } else {
                 // Create new record
-                console.log('🔄 Making POST request to:', endpoint);
+                log('🔄 Making POST request to:', endpoint);
                 result = await this.apiRequest(endpoint, 'POST', recordData);
-                console.log('✅ Create successful:', result);
-                this.showToast('Record added successfully', 'success');
+                log('✅ Create successful:', result);
+                this.showToast('Added', 'success');
             }
 
             const savedRecordId = result.data?.id || this.editingRecord;
@@ -3797,37 +3016,25 @@ class DataManager {
             // Upload reminder files if this is a reminder
             if (this.currentTable === 'reminders' && savedRecordId) {
                 await this.uploadReminderFiles(savedRecordId);
+            } else if (savedRecordId && this.reminderFiles?.length) {
+                await this.uploadQueuedFiles(this.currentTable, savedRecordId);
             }
 
             // Log activity for recent activity feed
             this.logActivity(this.editingRecord ?
-                `Updated ${this.currentTable.replace('_', ' ')}: ${recordData.name || recordData.holder_name || recordData.business_name || 'Record'}` :
-                `Added ${this.currentTable.replace('_', ' ')}: ${recordData.name || recordData.holder_name || recordData.business_name || 'Record'}`
+                `Updated ${this.currentTable.replace('_', ' ')}: ${recordData.name || recordData.holder_name || 'Record'}` :
+                `Added ${this.currentTable.replace('_', ' ')}: ${recordData.name || recordData.holder_name || 'Record'}`
             );
-            this.renderRecentActivity();
             this.closeModal();
-            this.loadTable(this.currentTable);
+            // Refresh whatever is on screen (the cache was cleared by the write).
+            if (this.currentSection === 'family-tree') this.renderFamilyTree();
+            else if (this.currentSection === 'dashboard') this.renderHome();
+            else if (this.tables[this.currentSection]) this.loadTable(this.currentSection);
             this.updateDashboardStats();
-            this.updateWelcomeStats();
-
-            // Refresh upcoming reminders if this is a reminder
-            if (this.currentTable === 'reminders') {
-                this.loadUpcomingReminders();
-            }
-
-            // If we're on family tree and added/edited a family member, refresh the tree
-            if (this.currentTable === 'family_members') {
-                // Small delay to ensure data is saved
-                setTimeout(() => {
-                    if (document.getElementById('familyTreeSection').classList.contains('active')) {
-                        this.renderFamilyTree();
-                    }
-                }, 500);
-            }
 
         } catch (error) {
+            // apiRequest already showed the server's message.
             console.error('Error saving record:', error);
-            this.showToast('Failed to save record', 'error');
         }
     }
 
@@ -3865,32 +3072,42 @@ class DataManager {
     }
 
     async deleteRecord(recordId) {
-        console.log('🗑️ Delete requested for record:', recordId, 'in table:', this.currentTable);
-
-        if (!this.currentTable) {
-            console.error('❌ No current table set');
-            this.showToast('Error: No table selected', 'error');
-            return;
-        }
-
-        this.showConfirmModal(
-            'Delete Record',
-            'Are you sure you want to delete this record? This action cannot be undone.',
-            async () => {
-                console.log('✅ Confirm callback executed, deleting record:', recordId);
-                try {
-                    await this.apiRequest(`/api/${this.currentTable}/${recordId}`, 'DELETE');
-
-                    this.showToast('Record deleted successfully', 'success');
-                    this.loadTable(this.currentTable);
-                    this.updateDashboardStats();
-                    this.updateWelcomeStats();
-                } catch (error) {
-                    console.error('Error deleting record:', error);
-                    this.showToast('Failed to delete record', 'error');
-                }
+        const tableName = this.currentTable;
+        if (!tableName) return;
+        const record = await this.findRecord(tableName, recordId);
+        if (isStatement(tableName, record)) return;
+        const name = record ? this.recordTitle(tableName, record) : 'this record';
+        this.showConfirmModal(`Delete “${name}”?`, "This can't be undone.", async () => {
+            try {
+                await this.apiRequest(`/api/${tableName}/${recordId}`, 'DELETE');
+                this.closeModal();
+                this.showToast('Deleted', 'success');
+                if (this.currentSection === 'family-tree') this.renderFamilyTree();
+                else if (this.currentSection === tableName) this.loadTable(tableName);
+                else if (this.currentSection === 'dashboard') this.renderHome();
+                this.updateDashboardStats();
+            } catch (error) {
+                console.error('Error deleting record:', error);
             }
-        );
+        });
+    }
+
+    /** The one thing that can change on a statement line. Saves straight away. */
+    async setCategory(select) {
+        const id = this._viewing?.id;
+        const record = id && await this.findRecord('income_sheet', id);
+        if (!record) return;
+        select.disabled = true;
+        try {
+            await this.apiRequest(`/api/income_sheet/${id}`, 'PUT', { category: select.value });
+            this.showToast('Saved', 'success');
+            if (this.currentSection === 'income_sheet') this.loadTable('income_sheet');
+            else if (this.currentSection === 'dashboard') this.renderHome();
+        } catch (error) {
+            select.value = cashOf(record).category;
+        }
+        select.disabled = false;
+        select.focus({ preventScroll: true });
     }
 
     manageFiles(recordId) {
@@ -3911,51 +3128,42 @@ class DataManager {
     }
 
     showModal() {
-        const modalOverlay = document.getElementById('modalOverlay');
-        if (modalOverlay) {
-            modalOverlay.style.display = 'flex';
-            modalOverlay.classList.add('show');
-            document.body.classList.add('modal-open');
-
-            // Focus first input
-            setTimeout(() => {
-                const firstInput = modalOverlay.querySelector('.form-input');
-                if (firstInput && !firstInput.disabled) {
-                    firstInput.focus();
-                }
-            }, 100);
-        }
+        const overlay = document.getElementById('modalOverlay');
+        if (!overlay) return;
+        this.pushLayer(overlay);
+        overlay.classList.remove('is-viewing');
+        overlay.classList.add('show');
+        overlay.style.display = 'flex';
+        document.body.classList.add('modal-open');
+        setTimeout(() => overlay.querySelector('.form-input:not([disabled])')?.focus(), 50);
     }
 
     closeModal() {
-        const modalOverlay = document.getElementById('modalOverlay');
-        if (modalOverlay) {
-            modalOverlay.classList.remove('show');
-            modalOverlay.style.display = 'none';
+        const overlay = document.getElementById('modalOverlay');
+        const viewing = this._viewing;
+        if (overlay) {
+            overlay.classList.remove('show', 'is-viewing');
+            overlay.style.display = 'none';
             document.body.classList.remove('modal-open');
         }
-
-        // Reset form state
+        if (viewing && this.tables[this.currentSection] && location.hash.split('/').length > 2) {
+            const who = this.currentSection === 'income_sheet' && this.cashState().chosen ? this.cashPick().who : null;
+            history.replaceState(history.state, '', `#/${this.currentSection}${who ? `/@${encodeURIComponent(who.key)}` : ''}`);
+        }
+        this._viewing = null;
+        this._secrets = null;
+        // A sheet may have switched tables (e.g. a person link); restore the table the screen shows.
+        if (this.tables[this.currentSection]) this.currentTable = this.currentSection;
+        else if (this.currentSection === 'family-tree') this.currentTable = 'family_members';
         this.editingRecord = null;
         this.isEditMode = false;
         this.uploadedFiles = [];
         this.reminderFiles = [];
         this.existingReminderFiles = {};
-
-        // Reset form
-        const form = document.getElementById('recordForm');
-        if (form) form.reset();
-
-        // Clear uploaded files UI
-        const uploadedFiles = document.getElementById('uploadedFiles');
-        const filesList = document.getElementById('filesList');
-        if (uploadedFiles && filesList) {
-            uploadedFiles.style.display = 'none';
-            filesList.innerHTML = '';
-        }
-
-        // Reset file upload initialization flag
+        document.getElementById('recordForm')?.reset();
         this.fileUploadInitialized = false;
+        const row = viewing ? document.querySelector(`#tableBody tr[data-id="${viewing.id}"]`) : null;
+        this.popLayer(overlay, row || document.getElementById('content'));
     }
 
     showGenericModal(title, contentHtml) {
@@ -3968,54 +3176,47 @@ class DataManager {
 
     // Show file view modal with custom content
     showFileViewModal(title, content) {
-        const modalOverlay = document.getElementById('fileViewModalOverlay');
-        const modalTitle = document.getElementById('fileViewModalTitle');
-        const modalBody = document.getElementById('fileViewModalBody');
-
-        if (modalOverlay && modalTitle && modalBody) {
-            modalTitle.textContent = title;
-            modalBody.innerHTML = content;
-            modalOverlay.style.display = 'flex';
-            modalOverlay.classList.add('show');
-            document.body.classList.add('modal-open');
-        }
+        const overlay = document.getElementById('fileViewModalOverlay');
+        const t = document.getElementById('fileViewModalTitle');
+        const body = document.getElementById('fileViewModalBody');
+        if (!overlay || !t || !body) return;
+        t.textContent = title;
+        body.innerHTML = content;
+        this.pushLayer(overlay);
+        overlay.style.display = 'flex';
+        overlay.classList.add('show');
+        document.getElementById('fileViewModalClose')?.focus();
     }
 
     // Close file view modal
     closeFileViewModal() {
-        const modalOverlay = document.getElementById('fileViewModalOverlay');
-        if (modalOverlay) {
-            modalOverlay.style.display = 'none';
-            modalOverlay.classList.remove('show');
-            document.body.classList.remove('modal-open');
-        }
+        const overlay = document.getElementById('fileViewModalOverlay');
+        if (!overlay) return;
+        overlay.style.display = 'none';
+        overlay.classList.remove('show');
+        this.popLayer(overlay);
     }
 
-    showConfirmModal(title, message, callback) {
-        console.log('🔔 Showing confirm modal:', title);
-        const confirmTitle = document.getElementById('confirmTitle');
-        const confirmMessage = document.getElementById('confirmMessage');
-        const confirmOverlay = document.getElementById('confirmModalOverlay');
-
-        if (confirmTitle) confirmTitle.textContent = title;
-        if (confirmMessage) confirmMessage.textContent = message;
-
+    showConfirmModal(title, message, callback, { confirmLabel = 'Delete' } = {}) {
+        document.getElementById('confirmTitle').textContent = title;
+        document.getElementById('confirmMessage').textContent = message;
+        document.getElementById('confirmOk').textContent = confirmLabel;
         this.confirmCallback = callback;
-
-        if (confirmOverlay) {
-            confirmOverlay.style.display = 'flex';
-            confirmOverlay.classList.add('show');
-            console.log('✅ Confirm modal displayed');
-        } else {
-            console.error('❌ confirmModalOverlay element not found!');
+        const overlay = document.getElementById('confirmModalOverlay');
+        if (overlay) {
+            this.pushLayer(overlay);
+            overlay.style.display = 'flex';
+            overlay.classList.add('show');
+            setTimeout(() => document.getElementById('confirmCancel')?.focus(), 50);
         }
     }
 
     closeConfirmModal() {
-        const confirmOverlay = document.getElementById('confirmModalOverlay');
-        if (confirmOverlay) {
-            confirmOverlay.classList.remove('show');
-            confirmOverlay.style.display = 'none';
+        const overlay = document.getElementById('confirmModalOverlay');
+        if (overlay) {
+            overlay.classList.remove('show');
+            overlay.style.display = 'none';
+            this.popLayer(overlay);
         }
         this.confirmCallback = null;
     }
@@ -4189,30 +3390,16 @@ class DataManager {
         }
     }
 
-    async filterTable(searchTerm) {
-        if (!this.currentTable) return;
-
-        const allData = this.getTableData(this.currentTable);
-
-        if (!searchTerm) {
-            this.filteredData = [...allData];
-        } else {
-            const term = searchTerm.toLowerCase();
-            this.filteredData = allData.filter(record => {
-                return Object.values(record).some(value =>
-                    String(value).toLowerCase().includes(term)
-                );
-            });
-        }
-
-        this.currentPage = 1;
-        await this.renderTableData();
+    filterTable(term) {
+        this.searchTerm = String(term || '').trim().toLowerCase();
+        clearTimeout(this._searchTimer);
+        this._searchTimer = setTimeout(() => this.applyAllFilters(), 120);
     }
 
     performGlobalSearch(searchTerm) {
         if (!searchTerm.trim()) return;
 
-        console.log('📍 Global search:', searchTerm);
+        log('📍 Global search:', searchTerm);
 
         // For now, just filter current table if one is selected
         if (this.currentTable) {
@@ -4223,27 +3410,10 @@ class DataManager {
     }
 
     async exportData() {
-        if (!this.currentTable) {
-            this.showToast('Please select a data section first', 'error');
-            return;
-        }
-
-        try {
-            // Fetch data from database API
-            const result = await this.apiRequest(`/api/${this.currentTable}`);
-            const data = result.data || [];
-            const table = this.tables[this.currentTable];
-
-            if (data.length === 0) {
-                this.showToast('No data to export', 'warning');
-                return;
-            }
-
-            this.downloadCSV(data, table.name);
-        } catch (error) {
-            console.error('Export error:', error);
-            this.showToast('Failed to export data', 'error');
-        }
+        if (!this.currentTable) return;
+        const data = await this.getTableData(this.currentTable, { fresh: true });
+        if (!data.length) { this.showToast('Nothing to export', 'warning'); return; }
+        this.downloadCSV(data, this.tables[this.currentTable].name);
     }
 
     async exportAllData() {
@@ -4326,63 +3496,30 @@ class DataManager {
         reader.readAsText(file);
     }
 
-    importJSON(content) {
+    // Restores an "Export all" file (or one table's array) by creating each row through the API.
+    async importJSON(content) {
         const data = JSON.parse(content);
-        let importedCount = 0;
-
-        Object.keys(data).forEach(tableName => {
-            if (this.tables[tableName] && Array.isArray(data[tableName])) {
-                this.saveTableData(tableName, data[tableName]);
-                importedCount += data[tableName].length;
-            }
-        });
-
-        this.showToast(`Imported ${importedCount} records successfully`, 'success');
-        this.loadTable(this.currentTable);
-        this.updateDashboardStats();
-        this.updateWelcomeStats();
+        const batches = Array.isArray(data) ? [[this.currentTable, data]] : Object.entries(data);
+        let ok = 0, failed = 0;
+        for (const [table, rows] of batches) {
+            if (!this.tables[table] || !Array.isArray(rows)) continue;
+            const r = await this.importRows(table, rows);
+            ok += r.ok; failed += r.failed;
+        }
+        this.finishImport(ok, failed);
     }
 
-    importCSV(content) {
-        if (!this.currentTable) {
-            this.showToast('Please select a data section first', 'error');
-            return;
-        }
-
-        const lines = content.split('\n').filter(line => line.trim());
-        if (lines.length < 2) {
-            this.showToast('CSV file must have at least a header and one data row', 'error');
-            return;
-        }
-
-        const headers = lines[0].split(',').map(h => h.replace(/"/g, '').trim());
-        const existingData = this.getTableData(this.currentTable);
-        const newData = [...existingData];
-
-        let importCount = 0;
-
-        for (let i = 1; i < lines.length; i++) {
-            const values = this.parseCSVLine(lines[i]);
-            const record = {};
-
-            headers.forEach((header, index) => {
-                record[header] = values[index] || '';
-            });
-
-            // Assign new ID
-            const newId = Math.max(0, ...newData.map(r => r.id || 0)) + 1;
-            record.id = newId;
-            record.created_at = new Date().toISOString();
-
-            newData.push(record);
-            importCount++;
-        }
-
-        this.saveTableData(this.currentTable, newData);
-        this.showToast(`Imported ${importCount} records from CSV`, 'success');
-        this.loadTable(this.currentTable);
-        this.updateDashboardStats();
-        this.updateWelcomeStats();
+    async importCSV(content) {
+        if (!this.tables[this.currentTable]) return;
+        const lines = content.split(/\r?\n/).filter(l => l.trim());
+        if (lines.length < 2) { this.showToast('The CSV has no rows', 'error'); return; }
+        const headers = this.parseCSVLine(lines[0]).map(h => h.replace(/"/g, '').trim());
+        const rows = lines.slice(1).map(line => {
+            const values = this.parseCSVLine(line);
+            return Object.fromEntries(headers.map((h, i) => [h, (values[i] ?? '').replace(/^"|"$/g, '')]));
+        });
+        const r = await this.importRows(this.currentTable, rows);
+        this.finishImport(r.ok, r.failed);
     }
 
     parseCSVLine(line) {
@@ -4413,39 +3550,24 @@ class DataManager {
     }
 
     showToast(message, type = 'info') {
-        const container = document.getElementById('toastContainer');
-        if (!container) return;
-
-        const toast = document.createElement('div');
-        toast.className = `toast toast-${type}`;
-
-        const icon = {
-            'success': '✅',
-            'error': '❌',
-            'warning': '⚠️',
-            'info': 'ℹ️'
-        };
-
-        toast.innerHTML = `
-                <span class="toast-icon">${icon[type] || icon.info}</span>
-                <span class="toast-message">${message}</span>
-                <button class="toast-close" onclick="this.parentElement.remove()">×</button>
-            `;
-
-        container.appendChild(toast);
-
-        // Show toast
-        setTimeout(() => toast.classList.add('show'), 100);
-
-        // Auto hide toast
-        setTimeout(() => {
-            toast.classList.remove('show');
-            setTimeout(() => {
-                if (toast.parentElement) {
-                    toast.parentElement.removeChild(toast);
-                }
-            }, 300);
-        }, 5000);
+        const box = document.getElementById('toastContainer');
+        if (!box) return;
+        const t = document.createElement('div');
+        t.className = `toast toast-${type}`;
+        t.setAttribute('role', type === 'error' ? 'alert' : 'status');
+        t.innerHTML = `<span class="toast-icon"></span><span class="toast-message">${esc(message)}</span><button type="button" class="toast-close" aria-label="Dismiss">×</button>`;
+        t.querySelector('.toast-close').onclick = () => t.remove();
+        box.appendChild(t);
+        while (box.children.length > 3) box.firstElementChild.remove();
+        requestAnimationFrame(() => t.classList.add('show'));
+        // Errors stay until dismissed; others fade after 4s unless hovered or focused.
+        if (type === 'error') return;
+        let timer;
+        const arm = () => { timer = setTimeout(() => { t.classList.remove('show'); setTimeout(() => t.remove(), 200); }, 4000); };
+        t.addEventListener('mouseenter', () => clearTimeout(timer));
+        t.addEventListener('mouseleave', arm);
+        t.addEventListener('focusin', () => clearTimeout(timer));
+        arm();
     }
 
     // ==========================
@@ -4461,28 +3583,21 @@ class DataManager {
     async fetchActivityLogs() {
         if (!window.dashboardAuth?.token) return this.activityLog || [];
         try {
-            console.log('🔄 Fetching activity logs from API...');
-            const result = await this.apiRequest('/api/activity-logs');
-            console.log('📊 Activity logs result:', result);
-            
+            const result = await this.apiRequest('/api/activity-logs', 'GET', null, { showLoader: false });
             if (result.success && result.data) {
-                this.activityLog = result.data.map(log => ({
-                    id: log.id,
-                    action: log.action,
-                    tableName: log.table_name,
-                    recordId: log.record_id,
-                    details: log.details,
-                    timestamp: log.created_at,
-                    ipAddress: log.ip_address,
-                    username: log.username || 'Unknown'
+                this.activityLog = result.data.map(entry => ({
+                    id: entry.id,
+                    action: entry.action,
+                    tableName: entry.table_name,
+                    recordId: entry.record_id,
+                    details: entry.details,
+                    timestamp: entry.created_at,
+                    username: entry.username || '',
                 }));
-                console.log('✅ Activity logs loaded:', this.activityLog.length, 'items');
                 this.renderRecentActivity();
-            } else {
-                console.warn('⚠️ No activity logs data:', result);
             }
         } catch (error) {
-            console.error('❌ Error fetching activity logs:', error);
+            console.error('Error fetching activity logs:', error);
         }
         return this.activityLog;
     }
@@ -4501,28 +3616,19 @@ class DataManager {
     }
 
     renderRecentActivity() {
-        const container = document.getElementById('recentActivityList');
-        if (!container) return;
-
-        container.innerHTML = '';
-        if (this.activityLog.length === 0) {
-            container.innerHTML =
-                '<div class="empty-activity">No Recent Activity<br/>Start adding data to see your activity timeline</div>';
-            return;
-        }
-
-        const ul = document.createElement('ul');
-        ul.className = 'activity-list';
-
-        this.activityLog.slice(0, 10).forEach(item => {
-            const li = document.createElement('li');
-            const table = (item.tableName || '').replace(/_/g, ' ');
-            const date = item.timestamp ? new Date(item.timestamp).toLocaleString() : (item.date || '');
-            li.textContent = `${item.action || item.message || ''} ${table} #${item.recordId || ''} - ${date} by ${item.username || ''}`.trim();
-            ul.appendChild(li);
-        });
-
-        container.appendChild(ul);
+        const box = document.getElementById('recentActivityList');
+        if (!box) return;
+        const items = (this.activityLog || []).filter(a => a.action && a.tableName).slice(0, 8);
+        if (!items.length) { box.innerHTML = '<div class="list-empty">Nothing yet</div>'; return; }
+        const verb = { CREATE: 'Added', UPDATE: 'Edited', DELETE: 'Deleted' };
+        box.innerHTML = items.map(a => {
+            const details = typeof a.details === 'string' ? safeJSON(a.details) : a.details;
+            const b = details?.body || {};
+            const name = b.name || b.title || b.company_name || b.holder_name || b.narration || b.bank_name || (a.recordId ? `#${a.recordId}` : '');
+            const table = this.tables[a.tableName]?.name || capital(String(a.tableName).replace(/_/g, ' '));
+            const open = a.action !== 'DELETE' && this.tables[a.tableName] && a.recordId ? ` data-open="${a.tableName}:${esc(a.recordId)}"` : '';
+            return `<div class="list-row"${open}><span class="list-title">${esc(verb[a.action] || capital(a.action.toLowerCase()))} <span class="muted">·</span> ${esc(name)}</span><span class="list-meta">${esc(table)} · ${esc(timeAgo(a.timestamp))}</span></div>`;
+        }).join('');
     }
 
     renderSearchResults(results) {
@@ -4549,7 +3655,7 @@ class DataManager {
 
     // Upload file to a record - Updated for entity table storage
     async uploadFileToRecord(table, recordId) {
-        console.log('📎 Uploading file to record:', table, recordId);
+        log('📎 Uploading file to record:', table, recordId);
 
         const fileInput = document.createElement('input');
         fileInput.type = 'file';
@@ -4608,47 +3714,8 @@ class DataManager {
     }
 
     // View files for a record in modal
-    async viewFilesForRecord(table, recordId) {
-        try {
-            console.log('📂 Fetching files for:', table, recordId);
-            const result = await this.apiRequest(`/files/record/${table}/${recordId}`);
-            const files = result.files || [];
-
-            if (files.length === 0) {
-                this.showToast('No files attached to this record', 'info');
-                return;
-            }
-
-            const filesHtml = files.map(file => `
-                    <div class="file-item" style="display: flex; align-items: center; justify-content: space-between; padding: 12px; border: 1px solid var(--color-border); border-radius: var(--radius-base); margin-bottom: 8px;">
-                        <div style="display: flex; align-items: center; gap: 12px;">
-                            <span style="font-size: 24px;">${this.getFileIcon(file.file_type || file.type || 'application/octet-stream')}</span>
-                            <div>
-                                <div style="font-weight: 500;">${file.file_name || file.name}</div>
-                                <div style="font-size: 12px; color: var(--color-text-secondary);">${this.formatFileSize(file.file_size || file.size)} • ${file.file_type || file.type || 'Unknown'}</div>
-                            </div>
-                        </div>
-                        <div style="display: flex; gap: 8px;">
-                            <button class="btn btn-secondary" onclick="app.downloadFileFromTable('${table}', '${recordId}', '${file.id}')" title="Download">⬇️</button>
-                            <button class="btn btn-danger" onclick="app.deleteFileFromTable('${table}', '${recordId}', '${file.id}')" title="Delete">🗑️</button>
-                        </div>
-                    </div>
-                `).join('');
-
-            this.showFileViewModal('Files', `
-                    <div style="display:flex; flex-direction:column; height:100%; max-height: 520px;">
-                        <div style="flex:1; min-height:0; overflow-y:auto; padding-bottom: 12px;">
-                            ${filesHtml}
-                        </div>
-                        <div style="display:flex; gap:12px; justify-content:flex-end; padding-top:16px; border-top: 1px solid var(--color-border); position: sticky; bottom: 0; background: var(--color-surface, #fff);">
-                            <button class="btn btn-primary" onclick="app.uploadFileToRecord('${table}', '${recordId}'); app.closeFileViewModal();">📎 Upload New File</button>
-                        </div>
-                    </div>
-                `);
-        } catch (error) {
-            console.error('Error viewing files:', error);
-            this.showToast('Failed to load files', 'error');
-        }
+    viewFilesForRecord(table, recordId) {
+        return this.viewRecord(recordId, table);
     }
 
     // Get file icon based on mime type
@@ -4663,68 +3730,1890 @@ class DataManager {
     }
 
     // Load files for a record and update UI
+    // Called after an upload: refresh the open sheet and drop the cached rows (file counts changed).
     async loadRecordFiles(table, recordId) {
-        try {
-            console.log('📍 Loading files for:', table, recordId);
-            const result = await this.apiRequest(`/files/record/${table}/${recordId}`);
-            const files = result.files || [];
-
-            const fileCountEl = document.getElementById(`file-count-${recordId}`);
-
-            if (fileCountEl) {
-                fileCountEl.textContent = files.length;
-                fileCountEl.style.display = files.length > 0 ? 'inline' : 'none';
-            }
-        } catch (error) {
-            console.error('❌ Error loading record files:', error);
+        this._tableCache?.delete(table);
+        if (this._viewing && String(this._viewing.id) === String(recordId)) {
+            const record = await this.findRecord(table, recordId);
+            if (record) this.loadSheetFiles(table, record);
         }
+        if (this.currentSection === table) this.loadTable(table);
     }
 
     // View all files in the Files section
     async viewAllFiles() {
-        try {
-            const result = await this.apiRequest('/files');
-            const files = result.files || [];
+        const result = await this.apiRequest('/files');
+        const files = result.files || [];
+        if (!files.length) { this.showToast('No files yet', 'info'); return; }
+        this.showFileViewModal('All files', files.map(f =>
+            `<div class="file-row">${icon('file')}<span class="file-name">${esc(f.file_name)}</span><span class="file-size">${esc(this.formatFileSize(f.file_size))}</span></div>`).join(''));
+        window.refreshIcons?.();
+    }
 
-            if (files.length === 0) {
-                this.showToast('No files uploaded yet', 'info');
+
+    // Wires the chrome: menus, theme, drawer, table/row/sheet delegation, keyboard and routing.
+    initShell() {
+        const $ = (id) => document.getElementById(id);
+        const closeMenus = (except) => document.querySelectorAll('.menu-wrap.open, .menu-wrap.active').forEach(m => {
+            if (m === except) return;
+            m.classList.remove('open', 'active');
+            m.querySelector('[aria-expanded]')?.setAttribute('aria-expanded', 'false');
+        });
+        const toggle = (wrap, btn) => {
+            const open = !wrap.classList.contains('open');
+            closeMenus(wrap);
+            wrap.classList.toggle('open', open);
+            btn.setAttribute('aria-expanded', String(open));
+        };
+        document.querySelectorAll('.nav-link').forEach((l, i) => l.style.setProperty('--i', i));
+        $('tableMenuBtn')?.addEventListener('click', (e) => { e.stopPropagation(); toggle($('tableMenu'), e.currentTarget); });
+        $('userMenuBtn')?.addEventListener('click', (e) => { e.stopPropagation(); this.syncThemeControl(); toggle($('userMenu'), e.currentTarget); });
+        document.addEventListener('click', (e) => { if (!e.target.closest('.menu-wrap')) closeMenus(); });
+        document.querySelectorAll('#tableMenu .menu-item, #userMenu .menu-item').forEach(i => i.addEventListener('click', () => closeMenus()));
+
+        document.querySelectorAll('[data-theme-set]').forEach(b => b.addEventListener('click', () => { window.setTheme?.(b.dataset.themeSet); this.syncThemeControl(); }));
+        $('logoutBtn')?.addEventListener('click', () => window.logout?.());
+        $('exportAllBtn')?.addEventListener('click', () => this.exportAllData());
+        $('treeAddBtn')?.addEventListener('click', () => this.addFamilyMember());
+        $('addReminderBtn')?.addEventListener('click', () => { this.currentTable = 'reminders'; this.showRecordForm(); });
+        $('allRemindersBtn')?.addEventListener('click', () => this.showSection('reminders'));
+        document.querySelectorAll('[data-family-view]').forEach(b => b.addEventListener('click', () => this.showSection(b.dataset.familyView)));
+        $('navScrim')?.addEventListener('click', () => $('sidebar')?.classList.remove('open'));
+
+        $('tableBody')?.addEventListener('click', (e) => {
+            const tr = e.target.closest('tr[data-id]');
+            if (!tr) return;
+            const act = e.target.closest('[data-act]')?.dataset.act;
+            if (act === 'edit') return this.editRecord(tr.dataset.id);
+            if (act === 'delete') return this.deleteRecord(tr.dataset.id);
+            this.viewRecord(tr.dataset.id);
+        });
+        // preventDefault: otherwise the same Enter "clicks" the sheet's Close button once it takes focus.
+        $('tableBody')?.addEventListener('keydown', (e) => {
+            if ((e.key === 'Enter' || e.key === ' ') && e.target.matches('tr[data-id]')) { e.preventDefault(); this.viewRecord(e.target.dataset.id); }
+        });
+        $('formFields')?.addEventListener('click', (e) => { const t = e.target.closest('[data-toggle-group]'); if (t) this.toggleFormGroup(t); });
+        const sidebar = $('sidebar');
+        if (sidebar) new MutationObserver(() => this.syncDrawer()).observe(sidebar, { attributes: true, attributeFilter: ['class'] });
+        // Keyboard navigation lands on the new page's title, so screen readers announce the change.
+        document.querySelectorAll('.nav-link').forEach(l => l.addEventListener('click', (e) => {
+            if (e.detail === 0) setTimeout(() => $('pageTitle')?.focus({ preventScroll: true }), 0);
+        }));
+        const chart = $('tableChartContainer');
+        chart?.addEventListener('change', (e) => { if (e.target.id === 'cfPeriod') this.setCashPeriod(e.target.value); else if (e.target.id === 'cfAccount') this.setCashPick(e.target.value, true); });
+        const tip = (e) => this.showCashTip(e.target.closest?.('[data-tip]'));
+        ['pointerover', 'focusin'].forEach(t => chart?.addEventListener(t, tip));
+        ['pointerleave', 'focusout', 'click'].forEach(t => chart?.addEventListener(t, () => this.showCashTip(null)));
+        document.querySelector('.main-content')?.addEventListener('scroll', () => this.showCashTip(null), { passive: true });
+        $('tableHead')?.addEventListener('click', (e) => {
+            const f = e.target.closest('[data-filter]');
+            if (f) { e.stopPropagation(); return this.showColumnFilter(f.dataset.filter); }
+            const s = e.target.closest('[data-sort]');
+            if (s) this.sortBy(s.dataset.sort);
+        });
+
+        document.addEventListener('click', (e) => {
+            const shv = e.target.closest('button[data-sh-toggle]');
+            if (shv) {
+                this._shView = shv.dataset.shToggle;
+                try { localStorage.setItem('lv-sh-view', this._shView); } catch (err) { }
+                this.renderCompanyCards(this.filteredData);
                 return;
             }
+            const co = e.target.closest('[data-co]');
+            if (co) {
+                this._shView = 'table';
+                const input = document.getElementById('tableSearch');
+                if (input) input.value = co.dataset.co;
+                this.filterTable(co.dataset.co);
+                return;
+            }
+            const cf = e.target.closest('[data-cf-do]');
+            if (cf) { this.onCashflowClick(cf); return; }
+            const pf = e.target.closest('[data-pf-edit], [data-pf-copy], [data-pf-go], [data-pf-file], [data-pf-upload], [data-pf-new]');
+            if (pf) { this.onProfileClick(pf); return; }
+            const peek = e.target.closest('[data-peek]');
+            if (peek) { const [t, id] = peek.dataset.peek.split(':'); this.viewRecord(id, t); return; }
+            const done = e.target.closest('[data-done]');
+            if (done) { this.completeReminder(done.dataset.done); return; }
+            const snooze = e.target.closest('[data-snooze]');
+            if (snooze) { this.snoozeReminder(snooze.dataset.snooze); return; }
+            const open = e.target.closest('[data-open]');
+            if (open) { const [t, id] = open.dataset.open.split(':'); this.closeModal(); this.openRecord(t, id); return; }
+            const go = e.target.closest('[data-go]');
+            if (go) { this.showSection(go.dataset.go); return; }
+            const member = e.target.closest('[data-member]');
+            if (member) this.showFamilyMemberDetails(member.dataset.member);
+        });
+        $('modalOverlay')?.addEventListener('click', (e) => this.onSheetClick(e));
+        $('modalOverlay')?.addEventListener('change', (e) => { if (e.target.id === 'sheetCategory') this.setCategory(e.target); });
+        $('recordForm')?.addEventListener('change', () => this.applyFormConditions());
+        $('fileViewModalClose')?.addEventListener('click', () => this.closeFileViewModal());
+        $('fileViewModalOverlay')?.addEventListener('click', (e) => { if (e.target === e.currentTarget) this.closeFileViewModal(); });
+        $('confirmModalOverlay')?.addEventListener('click', (e) => { if (e.target === e.currentTarget) this.closeConfirmModal(); });
 
-            const filesHtml = files.map(file => `
-                    <div class="file-item" style="display: flex; align-items: center; justify-content: space-between; padding: 12px; border: 1px solid var(--color-border); border-radius: var(--radius-base); margin-bottom: 8px;">
-                        <div style="display: flex; align-items: center; gap: 12px;">
-                            <span style="font-size: 24px;">${this.getFileIcon(file.mime_type)}</span>
-                            <div>
-                                <div style="font-weight: 500;">${file.file_name}</div>
-                                <div style="font-size: 12px; color: var(--color-text-secondary);">${this.formatFileSize(file.file_size)} • ${file.mime_type} • ${file.record_type || 'General'}</div>
-                            </div>
-                        </div>
-                        <div style="display: flex; gap: 8px;">
-                            <button class="btn btn-secondary" onclick="app.downloadFileFromTable('${file.id}')" title="Download">⬇️</button>
-                            <button class="btn btn-danger" onclick="app.deleteFileFromTable('${file.id}')" title="Delete">🗑️</button>
-                        </div>
-                    </div>
-                `).join('');
+        document.addEventListener('keydown', (e) => this.onKey(e));
+        window.addEventListener('popstate', () => { if (window.dashboardAuth?.token) this.route(); });
+        let resizeTimer;
+        window.addEventListener('resize', () => {
+            clearTimeout(resizeTimer);
+            resizeTimer = setTimeout(() => { if (this.currentSection === 'family-tree') this.drawFamilyLinks(); }, 150);
+        });
+        window.showToast = (m, t) => this.showToast(m, t);
+    }
 
-            this.showGenericModal('All Files', `
-                    <div style="max-height: 500px; overflow-y: auto;">
-                        ${filesHtml}
+    syncThemeControl() {
+        const pref = document.documentElement.dataset.themePref || 'system';
+        document.querySelectorAll('[data-theme-set]').forEach(b => b.setAttribute('aria-pressed', String(b.dataset.themeSet === pref)));
+    }
+
+    // Esc closes the topmost layer; "/" searches; "n" creates; ⌘/Ctrl+Enter saves the open form.
+    onKey(e) {
+        const isOpen = (id) => { const el = document.getElementById(id); return !!el && getComputedStyle(el).display !== 'none'; };
+        const typing = e.target.closest?.('input, textarea, select, [contenteditable="true"]');
+        if (e.key === 'Escape') {
+            if (this.closeColumnFilter(true)) return;
+            if (isOpen('confirmModalOverlay')) return this.closeConfirmModal();
+            if (isOpen('twoFAModalOverlay')) return close2FAModal();
+            if (isOpen('fileViewModalOverlay')) return this.closeFileViewModal();
+            if (isOpen('filePreviewModal')) { const p = document.getElementById('filePreviewModal'); p.style.display = 'none'; return p.classList.remove('show'); }
+            if (isOpen('modalOverlay')) return this.closeModal();
+            const menu = document.querySelector('.menu-wrap.open, .menu-wrap.active');
+            if (menu) {
+                menu.classList.remove('open', 'active');
+                const trigger = menu.querySelector('[aria-expanded]');
+                trigger?.setAttribute('aria-expanded', 'false');
+                return trigger?.focus();
+            }
+            if (document.getElementById('sidebar')?.classList.contains('open')) return document.getElementById('sidebar').classList.remove('open');
+            if (e.target.id === 'tableSearch') { e.target.value = ''; this.filterTable(''); e.target.blur(); }
+            return;
+        }
+        if ((e.metaKey || e.ctrlKey) && e.key === 'Enter' && isOpen('modalOverlay') && !document.getElementById('modalOverlay').classList.contains('is-viewing')) {
+            e.preventDefault();
+            return this.saveRecord();
+        }
+        if (typing || e.metaKey || e.ctrlKey || e.altKey) return;
+        if (['modalOverlay', 'confirmModalOverlay', 'twoFAModalOverlay', 'fileViewModalOverlay'].some(isOpen)) return;
+        if (e.key === '/' && this.tables[this.currentSection]) { e.preventDefault(); document.getElementById('tableSearch')?.focus(); }
+        else if (e.key === 'n' || e.key === 'N') {
+            if (this.tables[this.currentSection]) { e.preventDefault(); this.showRecordForm(); }
+            else if (this.currentSection === 'family-tree') { e.preventDefault(); this.addFamilyMember(); }
+        }
+    }
+
+    // URL is #/<section>[/<id>]; back/forward and reloads land on the same screen.
+    route() {
+        const [section, id] = location.hash.replace(/^#\/?/, '').split('/');
+        const known = section === 'dashboard' || section === 'family-tree' || !!this.tables[section];
+        // Cashflow keeps the person in the address (#/income_sheet/@m6), so Back goes from a person to the chooser.
+        const who = section === 'income_sheet' && id?.startsWith('@') ? decodeURIComponent(id.slice(1)) : null;
+        if (section === 'income_sheet' && (!id || who) && this.currentSection === 'income_sheet' && this._dataTable === 'income_sheet') return this.setCashWho(who);
+        return this.showSection(known ? section : 'dashboard', { openId: who ? undefined : id, cashWho: who, fromRoute: true });
+    }
+
+    openRecord(tableName, id) {
+        if (!this.tables[tableName]) return;
+        return this.showSection(tableName, { openId: id });
+    }
+
+    setPageMeta(title, count = '') {
+        const t = document.getElementById('pageTitle');
+        const c = document.getElementById('pageCount');
+        if (t && title) t.textContent = title;
+        if (c) c.textContent = count === '' || count === null ? '' : String(count);
+        const s = document.getElementById('pageStatus');
+        if (s && title) s.innerHTML = '';
+        if (title) document.title = title === 'Home' ? 'LifeBook' : `${title} · LifeBook`;
+    }
+
+    defaultSort(tableName) {
+        const d = { income_sheet: ['entry_date', -1], reminders: ['reminder_date', 1], stocks: ['cv', -1], shareholdings: ['company_name', 1] }[tableName];
+        return d ? { table: tableName, key: d[0], dir: d[1] } : { table: tableName, key: null, dir: 0 };
+    }
+
+    // Normalises VIEW[table].list into column objects the header, cells, sort and filter all share.
+    // Normalises VIEW[table].list into column objects the header, cells, sort and filter all share.
+    listColumns(tableName) {
+        const table = this.tables[tableName];
+        const view = VIEW[tableName] || {};
+        const byName = Object.fromEntries(table.fields.map(f => [f.name, f]));
+        const spec = view.list || table.fields.slice(0, 5).map(f => f.name);
+        const declared = spec.some(c => typeof c === 'object' && c.primary);
+        return spec.map((c, i) => {
+            const o = typeof c === 'string' ? { f: c } : { ...c };
+            o.key = o.key || o.f;
+            o.field = byName[o.f] || { name: o.key, type: 'text' };
+            o.fmt = o.f ? fieldFormat(o.field) : 'computed';
+            o.label = o.label || this.label(tableName, o.f || o.key);
+            o.num = o.num ?? ['money', 'pct', 'int', 'area'].includes(o.fmt);
+            o.primary = o.primary ?? (!declared && i === 0);
+            o.p = o.p || 1;
+            o.filterable = !!o.f && !o.primary && (o.field.type === 'select' || o.fmt === 'person');
+            return o;
+        });
+    }
+
+    label(tableName, name) {
+        const field = this.tables[tableName]?.fields.find(f => f.name === name);
+        return VIEW[tableName]?.labels?.[name] || GLOBAL_LABELS[name] || field?.label || capital(String(name).replace(/_/g, ' '));
+    }
+
+    personName(id, { short = false } = {}) {
+        if (isBlank(id)) return '';
+        const m = (this._familyMembers || []).find(x => String(x.id) === String(id));
+        if (!m) return `#${id}`;
+        return short ? String(m.name || '').split(/\s+/)[0] : m.name;
+    }
+
+    recordTitle(tableName, r) {
+        if (!r) return '';
+        const v = VIEW[tableName] || {};
+        const t = typeof v.title === 'function' ? v.title(r) : null;
+        return t || r.name || r.title || r.company_name || r.holder_name || `#${r.id}`;
+    }
+
+    // Rows in memory belong to `_dataTable` only — ids repeat across tables, so never look them up for another table.
+    async findRecord(tableName, id) {
+        const same = (r) => String(r.id) === String(id);
+        if (this._dataTable === tableName) {
+            const local = (this._originalTableData || []).find(same);
+            if (local) return local;
+        }
+        const rows = await this.getTableData(tableName);
+        return (rows || []).find(same) || null;
+    }
+
+    formatValue(field, value, row, { list = false, rel = false } = {}) {
+        const fmt = fieldFormat(field);
+        if (isBlank(value)) return '<span class="muted">—</span>';
+        switch (fmt) {
+            case 'money': return money(value, { dec: list ? 0 : (Number(value) % 1 ? 2 : 0) });
+            case 'pct': return pct(value);
+            case 'int': return esc(Number(value).toLocaleString('en-IN'));
+            case 'area': return `${esc(Number(value).toLocaleString('en-IN'))} <span class="muted">sq ft</span>`;
+            case 'date':
+            case 'datetime': {
+                if (rel) {
+                    const n = daysFromToday(value);
+                    const cls = n < 0 ? 'neg' : n <= 7 ? 'warn' : '';
+                    const sr = n < 0 ? '<span class="sr-only"> (overdue)</span>' : '';
+                    return `<span class="${cls}">${esc(relDay(value))}</span>${sr}`;
+                }
+                return esc(fmtDate(value, { time: fmt === 'datetime', year: list ? 'auto' : 'always' }));
+            }
+            case 'person': return esc(this.personName(value, { short: list }));
+            case 'masked': return masked(value);
+            case 'secret': return '<span aria-hidden="true">••••••</span><span class="sr-only">hidden</span>';
+            case 'id': return list ? `<span class="tabular">${esc(value)}</span>` : `<span class="mono">${esc(value)}</span>`;
+            case 'status': return statusHtml(value);
+            case 'bool': return value === true || /^(yes|true|1)$/i.test(String(value)) ? 'Yes' : 'No';
+            case 'file': return Array.isArray(value) ? `${value.length} file${value.length === 1 ? '' : 's'}` : '';
+            default: return esc(value);
+        }
+    }
+
+    sortValue(col, row) {
+        if (col.value) return col.value(row, this);
+        const v = row[col.f];
+        if (isBlank(v)) return null;
+        if (col.fmt === 'date' || col.fmt === 'datetime') return parseDate(v)?.getTime() ?? null;
+        if (['money', 'pct', 'int', 'area'].includes(col.fmt)) return toNum(v);
+        if (col.fmt === 'person') return this.personName(v).toLowerCase();
+        return String(v).toLowerCase();
+    }
+
+    // Header click cycles ascending → descending → off.
+    sortBy(key) {
+        const s = this.sortState || {};
+        if (s.key !== key) this.sortState = { table: this.currentTable, key, dir: 1 };
+        else if (s.dir === 1) this.sortState = { table: this.currentTable, key, dir: -1 };
+        else this.sortState = { table: this.currentTable, key: null, dir: 0 };
+        this.createTableHeaders(this.tables[this.currentTable], this.currentTable);
+        this.applyAllFilters();
+    }
+
+    clearSearchAndFilters() {
+        const input = document.getElementById('tableSearch');
+        if (input) input.value = '';
+        this.searchTerm = '';
+        this.activeFilters = {};
+        if (this.currentTable === 'income_sheet') this.setCashFilter();
+        this.applyAllFilters();
+    }
+
+    searchText(row) {
+        return Object.entries(row)
+            .filter(([k]) => !SECRET_FIELDS.has(k) && k !== 'files')
+            .map(([k, v]) => PERSON_FIELDS.has(k) ? this.personName(v) : v)
+            .join(' ').toLowerCase();
+    }
+
+    showSkeleton(rows = 8) {
+        const tbody = document.getElementById('tableBody');
+        if (!tbody) return;
+        const widths = ['w-160', 'w-96', 'w-64', 'w-120', 'w-64', 'w-96'];
+        const cols = this._cols || [];
+        tbody.innerHTML = Array.from({ length: rows }, () =>
+            `<tr class="skeleton-row" aria-hidden="true">${cols.map((c, i) => `<td class="${c.num ? 'num' : ''}" data-field="${c.key}" data-priority="${c.p}"><span class="skeleton-bar ${widths[i % widths.length]}"></span></td>`).join('')}<td></td></tr>`
+        ).join('');
+    }
+
+    renderCell(c, row) {
+        const raw = this.isUnknown(this.currentTable, c.f, row[c.f]) ? null : row[c.f];
+        const html = c.render ? c.render(row, this) : this.formatValue(c.field, raw, row, { list: true, rel: c.rel });
+        const cls = [c.num && 'num', c.primary && 'primary'].filter(Boolean).join(' ');
+        let inner = html;
+        let title = '';
+        if (c.primary) {
+            const f = typeof row.files === 'string' ? safeJSON(row.files) : row.files;
+            const files = Array.isArray(f) && f.length ? `<span class="cell-files" title="${f.length} file${f.length === 1 ? '' : 's'}">${icon('paperclip')}${f.length}</span>` : '';
+            const lead = LEAD[this.currentTable]?.(row) || '';
+            inner = `<span class="cell-lead">${lead}<span class="cell-main">${html}${files}</span></span>`;
+            title = ` title="${esc(this.recordTitle(this.currentTable, row))}"`;
+        }
+        return `<td${cls ? ` class="${cls}"` : ''} data-field="${c.key}" data-priority="${c.p}"${title}>${inner}</td>`;
+    }
+
+    rowActions(row) {
+        if (isStatement(this.currentTable, row)) return '<td class="actions-cell"></td>';
+        const title = esc(this.recordTitle(this.currentTable, row));
+        return `<td class="actions-cell"><div class="row-actions">`
+            + `<button type="button" class="icon-btn icon-btn-sm" data-act="edit" aria-label="Edit ${title}">${icon('pencil')}</button>`
+            + `<button type="button" class="icon-btn icon-btn-sm danger" data-act="delete" aria-label="Delete ${title}">${icon('trash-2')}</button>`
+            + `</div></td>`;
+    }
+
+    monthGroupRow(date, span) {
+        if (!date) return `<tr class="group-row"><td colspan="${span}">Undated</td></tr>`;
+        const i = date.getFullYear() * 12 + date.getMonth();
+        const rows = this.filteredData.map(cashOf).filter(c => c.month === i);
+        const f = this.cashState(), { account, view } = this.cashPick();
+        const narrowed = account || f.cat || f.flow || this.searchTerm || Object.keys(this.activeFilters || {}).length;
+        // Across all banks a month reads as income and spending; one account, or a filtered list, as what went in and out.
+        const paid = (c) => c.category === 'Card Bills' ? c.inn : 0;
+        const parts = view === 'cards' ? [['Spent', c => c.out], ['Paid', paid], ['Refunded', c => c.inn - paid(c)]].filter(([l, of], j) => !j || sum(rows, of))
+            : narrowed ? [['In', c => c.inn], ['Out', c => c.out]] : [['Income', c => c.income], ['Spending', c => c.spending]];
+        return `<tr class="group-row"><td colspan="${span}">${esc(monthName(i))}${parts.map(([l, of]) => ` <span class="muted">·</span> ${l} ${money(sum(rows, of), { compact: true })}`).join('')}</td></tr>`;
+    }
+
+    stockDisplayName(record) {
+        const member = (this._familyMembers || []).find(m => String(m.id) === String(record.family_member_id));
+        const name = (record.name || '').trim();
+        // Legacy rows stored the person's name in `name`; fall back to the symbol then.
+        if (!name || (member && name.toLowerCase() === String(member.name || '').toLowerCase())) return record.stock_name || '';
+        return name;
+    }
+
+    portfolioTotals(rows) {
+        let current = 0, invested = 0, pnl = 0, cmpHold = 0, today = 0, prevValue = 0, live = 0, total = 0;
+        (rows || []).filter(r => r.status !== 'Sold').forEach(r => {
+            const c = this._stockCalc(r);
+            total++;
+            if (c.livePrice != null) live++;
+            if (c.currentValue != null) current += c.currentValue;
+            if (c.holdValue != null) invested += c.holdValue;
+            if (c.pnl != null) { pnl += c.pnl; cmpHold += c.holdValue; }
+            if (c.change != null && c.price != null) { today += c.change * c.shares; prevValue += (c.price - c.change) * c.shares; }
+        });
+        return {
+            current, invested, pnl, total, live,
+            pnlPct: cmpHold ? pnl / cmpHold * 100 : null,
+            today: live ? today : null,
+            todayPct: prevValue ? today / prevValue * 100 : null,
+        };
+    }
+
+    // [title, fieldNames, opts][] for forms and sheets; any field not named in VIEW groups lands in "More".
+    fieldGroups(tableName) {
+        const fields = this.tables[tableName].fields.map(f => f.name);
+        const groups = (VIEW[tableName]?.groups || [['', fields]]).map(([t, fs, o]) => [t, fs.filter(f => fields.includes(f)), o || {}]);
+        const named = new Set(groups.flatMap(g => g[1]));
+        const rest = fields.filter(f => !named.has(f));
+        if (rest.length) {
+            const more = groups.find(g => g[0] === 'More');
+            if (more) more[1].push(...rest); else groups.push(['More', rest, {}]);
+        }
+        return groups.filter(g => g[1].length);
+    }
+
+    formGroup(tableName, field, record, gid, collapsed = false) {
+        let value = record[field.name];
+        if (value === true) value = 'Yes';
+        else if (value === false) value = 'No';
+        if (isBlank(value) || field.type === 'file') value = '';
+        if (field.type === 'datetime-local' && value) {
+            const d = new Date(value);
+            value = isNaN(d) ? '' : new Date(d.getTime() - d.getTimezoneOffset() * 60000).toISOString().slice(0, 16);
+        }
+        if (field.type === 'date' && value) value = String(value).slice(0, 10);
+        const wide = field.type === 'textarea' || field.type === 'file';
+        const unit = fieldFormat(field) === 'area' ? ' (sq ft)' : '';
+        return `<div class="form-group${wide ? ' span-2' : ''}${collapsed ? ' is-collapsed' : ''}" data-group="${gid}"><label for="${field.name}" class="form-label">${esc(this.label(tableName, field.name))}${unit}</label>${this.generateFieldInput(field, value)}</div>`;
+    }
+
+    // Groups with `when` (e.g. Loan when "Loan on it" = Yes) stay hidden until their switch is on.
+    applyFormConditions() {
+        const form = document.getElementById('recordForm');
+        if (!form) return;
+        form.querySelectorAll('.form-section[data-when]').forEach(head => {
+            const [field, expected] = head.dataset.when.split('=');
+            const el = form.elements[field];
+            const on = !!el && String(el.value).toLowerCase() === expected.toLowerCase();
+            form.querySelectorAll(`[data-group="${head.dataset.group}"]`).forEach(n => n.classList.toggle('is-collapsed', !on));
+        });
+    }
+
+    sheetRow(tableName, name, record, title = '') {
+        const field = this.tables[tableName].fields.find(f => f.name === name);
+        const raw = record[name];
+        if (!field || field.type === 'file' || this.isUnknown(tableName, name, raw)) return '';
+        const own = VIEW[tableName]?.sheetRows?.[name];
+        if (own) return own(record).map(([l, v]) => `<dt>${esc(l)}</dt><dd><span class="value">${v}</span></dd>`).join('');
+        const fmt = fieldFormat(field);
+        // Don't repeat what the sheet already says: the title, or the linked person under another label.
+        if (fmt === 'text' && String(raw).trim() === String(title).trim()) return '';
+        const who = record.family_member_id ? this.personName(record.family_member_id) : '';
+        if (fmt === 'text' && who && /owner|holder|insured|borrower|account_holder/.test(name) && String(raw).trim().toLowerCase() === who.toLowerCase()) return '';
+        const label = this.label(tableName, name);
+        let value = this.formatValue(field, raw, record);
+        let actions = '';
+        const keep = (secret) => { const k = `s${this._secrets.size + 1}`; this._secrets.set(k, String(secret)); return k; };
+        if (fmt === 'secret' || fmt === 'masked') {
+            const k = keep(raw);
+            value = `<span data-secret-value="${k}" data-kind="${fmt}">${fmt === 'secret' ? '••••••' : masked(raw)}</span>`;
+            actions = `<button type="button" class="icon-btn" data-reveal="${k}" aria-label="Show ${esc(label)}" aria-pressed="false">${icon('eye')}</button><button type="button" class="icon-btn" data-copy="${k}" aria-label="Copy ${esc(label)}">${icon('copy')}</button>`;
+        } else if (fmt === 'id') {
+            actions = `<button type="button" class="icon-btn" data-copy="${keep(raw)}" aria-label="Copy ${esc(label)}">${icon('copy')}</button>`;
+        } else if (fmt === 'person' && this._familyMembers?.some(m => String(m.id) === String(raw))) {
+            value = `<button type="button" class="link-btn" data-member="${esc(raw)}">${esc(this.personName(raw))}</button>`;
+        }
+        return `<dt>${esc(label)}</dt><dd><span class="value">${value}</span>${actions ? `<span class="kv-actions">${actions}</span>` : ''}</dd>`;
+    }
+
+    // Blank, or a zero that means "not known" for this table (VIEW.zeroIsBlank).
+    isUnknown(tableName, field, v) {
+        return isBlank(v) || (!!VIEW[tableName]?.zeroIsBlank?.includes(field) && !(toNum(v) > 0));
+    }
+
+    sheetFacts(tableName, record) {
+        const table = this.tables[tableName];
+        const facts = (VIEW[tableName]?.facts || []).map(f => {
+            if (typeof f === 'function') return f(record, this);
+            const field = table.fields.find(x => x.name === f);
+            return field && !this.isUnknown(tableName, f, record[f]) ? [this.label(tableName, f), this.formatValue(field, record[f], record)] : null;
+        }).filter(Boolean);
+        if (facts.length < 2) return '';
+        return `<div class="facts">${facts.map(([l, h]) => `<div class="fact"><div class="fact-label">${esc(l)}</div><div class="fact-value">${h}</div></div>`).join('')}</div>`;
+    }
+
+    onSheetClick(e) {
+        const overlay = document.getElementById('modalOverlay');
+        if (e.target === overlay) return this.closeModal();
+        const v = this._viewing;
+        const sheet = e.target.closest('[data-sheet]')?.dataset.sheet;
+        if (sheet === 'edit' && v) return this.showRecordForm(v.id);
+        if (sheet === 'delete' && v) return this.deleteRecord(v.id);
+        const reveal = e.target.closest('[data-reveal]');
+        if (reveal) {
+            const k = reveal.dataset.reveal;
+            const span = overlay.querySelector(`[data-secret-value="${k}"]`);
+            const shown = reveal.getAttribute('aria-pressed') === 'true';
+            const secret = this._secrets?.get(k) || '';
+            if (span) span.textContent = shown ? (span.dataset.kind === 'secret' ? '••••••' : `•••• ${last4(secret)}`) : secret;
+            reveal.setAttribute('aria-pressed', String(!shown));
+            reveal.innerHTML = icon(shown ? 'eye' : 'eye-off');
+            window.refreshIcons?.();
+            return;
+        }
+        const copy = e.target.closest('[data-copy]');
+        if (copy) {
+            navigator.clipboard?.writeText(this._secrets?.get(copy.dataset.copy) || '').then(() => this.showToast('Copied', 'success'), () => this.showToast('Copy failed', 'error'));
+            return;
+        }
+        if (!v) return;
+        const dl = e.target.closest('[data-file-dl]');
+        if (dl) return this.downloadFileFromTable(v.table, v.id, dl.dataset.fileDl);
+        const del = e.target.closest('[data-file-del]');
+        if (del) return this.deleteFileFromTable(v.table, v.id, del.dataset.fileDel);
+        if (e.target.closest('[data-file-up]')) return this.uploadFileToRecord(v.table, v.id);
+    }
+
+    async loadSheetFiles(tableName, record) {
+        const box = document.getElementById('sheetFiles');
+        if (!box) return;
+        const reminders = tableName === 'reminders';
+        try {
+            const res = await this.apiRequest(reminders ? `/api/reminders/${record.id}/files` : `/files/record/${tableName}/${record.id}`, 'GET', null, { showLoader: false });
+            if (this._viewing?.id !== record.id) return;
+            const files = res.files || res.data || [];
+            const kind = (m = '') => m.startsWith('image/') ? 'image' : m.includes('pdf') ? 'file-text' : /sheet|excel|csv/.test(m) ? 'file-spreadsheet' : 'file';
+            box.innerHTML = files.map(f => {
+                const name = f.file_name || f.original_name || f.name || 'File';
+                const size = f.file_size || f.size;
+                const actions = reminders
+                    ? `<a class="icon-btn" href="${this.API_BASE_URL}/api/reminders/files/${esc(f.id)}/download" target="_blank" rel="noopener" aria-label="Download">${icon('download')}</a>`
+                    : `<button type="button" class="icon-btn" data-file-dl="${esc(f.id)}" aria-label="Download">${icon('download')}</button><button type="button" class="icon-btn danger" data-file-del="${esc(f.id)}" aria-label="Delete file">${icon('trash-2')}</button>`;
+                return `<div class="file-row">${icon(kind(f.mime_type || f.file_type || f.type || ''))}<span class="file-name" title="${esc(name)}">${esc(name)}</span><span class="file-size">${size ? esc(this.formatFileSize(size)) : ''}</span>${actions}</div>`;
+            }).join('') + (reminders
+                ? (files.length ? '' : '<div class="list-empty">None</div>')
+                : `<div class="files-footer"><button type="button" class="btn btn-ghost btn-sm" data-file-up>${icon('upload')}Upload</button></div>`);
+            window.refreshIcons?.();
+        } catch (e) {
+            box.innerHTML = '<div class="list-empty">Couldn\'t load files</div>';
+        }
+    }
+
+    // Amortised balance: P·((1+i)^n − (1+i)^k) / ((1+i)^n − 1); falls back to the principal when terms are missing.
+    loanOutstanding(l) {
+        const P = toNum(l.loan_amount);
+        if (P === null) return 0;
+        const i = (toNum(l.interest_rate) || 0) / 1200;
+        const start = parseDate(l.loan_start_date), end = parseDate(l.loan_end_date);
+        let n = (toNum(l.loan_term_years) || 0) * 12 + (toNum(l.loan_term_months) || 0);
+        if (!n && start && end) n = monthsBetween(start, end);
+        if (!i || !n || !start) return P;
+        const k = Math.min(Math.max(monthsBetween(start, new Date()), 0), n);
+        return P * (Math.pow(1 + i, n) - Math.pow(1 + i, k)) / (Math.pow(1 + i, n) - 1);
+    }
+
+    // Home: net worth, four tiles, what's due, today's movers, family — computed from data the app already reads.
+    async renderHome() {
+        const reqId = this._homeReq = (this._homeReq || 0) + 1;
+        const live = () => reqId === this._homeReq && this.currentSection === 'dashboard';
+        const names = ['stocks', 'shareholdings', 'properties', 'assets', 'loans', 'policies', 'cards', 'reminders', 'family_members'];
+        const cash = this.getTableData('income_sheet');
+        const results = await Promise.all(names.map(n => this.getTableData(n)));
+        if (!live()) return;
+        const d = Object.fromEntries(names.map((n, i) => [n, results[i] || []]));
+        this._familyMembers = d.family_members;
+        const greet = document.getElementById('homeGreeting');
+        if (greet) {
+            const u = window.dashboardAuth?.currentUser || {};
+            const first = String(u.fullName || u.full_name || '').trim().split(/\s+/)[0] || (/^admin$/i.test(u.username || '') ? '' : u.username || '');
+            const h = new Date().getHours();
+            const hello = h < 12 ? 'Good morning' : h < 17 ? 'Good afternoon' : 'Good evening';
+            const day = new Date().toLocaleDateString('en-IN', { weekday: 'long', day: 'numeric', month: 'long' });
+            greet.innerHTML = `${esc(hello)}${first ? `, ${esc(first)}` : ''} <span class="muted">· ${esc(day)}</span>`;
+        }
+        if (!this._homeEntered) {
+            this._homeEntered = true;
+            const home = document.getElementById('dashboard');
+            home?.classList.add('is-entering');
+            setTimeout(() => home?.classList.remove('is-entering'), 2400);
+        }
+        this.renderUpcoming(d);
+        this.renderHomeFamily(d);
+        window.refreshIcons?.();
+        // Money waits (≤5s) for live prices so nothing shows a fallback number and then jumps.
+        const paint = () => { this.renderNetWorth(d); this.renderHomeTiles(d); this.renderMovers(d); window.refreshIcons?.(); };
+        const quotes = d.stocks.length ? this.loadStockQuotes(d.stocks) : null;
+        d.income_sheet = await cash;
+        if (!live()) return;
+        if (quotes) {
+            const inTime = await Promise.race([quotes.then(() => true), new Promise(r => setTimeout(() => r(false), 5000))]);
+            if (!live()) return;
+            paint();
+            if (!inTime) quotes.then(() => { if (live()) paint(); });
+        } else {
+            paint();
+        }
+    }
+
+    renderNetWorth(d) {
+        const box = document.getElementById('homeNetWorth');
+        if (!box) return;
+        const activeLoans = d.loans.filter(l => ['Active', 'Overdue'].includes(l.loan_status));
+        const stocks = this.portfolioTotals(d.stocks);
+        const parts = [
+            ['Stocks', stocks.current, 'stocks'],
+            ['Unlisted', sum(d.shareholdings, r => r.current_value), 'shareholdings'],
+            ['Property', sum(d.properties, r => r.property_value), 'properties'],
+            ['Assets', sum(d.assets, r => toNum(r.current_value) ?? toNum(r.purchase_price)), 'assets'],
+        ];
+        const loans = activeLoans.reduce((a, l) => a + this.loanOutstanding(l), 0);
+        const gross = parts.reduce((a, p) => a + p[1], 0);
+        box.hidden = gross <= 0;
+        if (gross <= 0) return;
+        const net = gross - loans;
+        const value = document.getElementById('netWorthValue');
+        this._netTarget = net;
+        if (!this._netCounted) {
+            this._netCounted = true;
+            this.countUp(value, () => this._netTarget, (v) => money(v, { compact: true }));
+        } else if (!this._counting) {
+            value.innerHTML = money(net, { compact: true });
+        }
+        value.title = moneyText(net);
+        const today = document.getElementById('netWorthToday');
+        if (today) today.innerHTML = stocks.today != null
+            ? `<span class="delta-pill ${stocks.today >= 0 ? 'pos' : 'neg'}">${stocks.today > 0 ? icon('sparkles') : ''}${money(stocks.today, { signed: true })}${stocks.todayPct != null ? ` · ${pct(stocks.todayPct, { signed: true })}` : ''}</span><span class="muted">today</span>` : '';
+
+        // Allocation donut (part-to-whole) + legend that carries every value.
+        const R = 52, C = 2 * Math.PI * R, GAP = 3;
+        let offset = 0;
+        const segs = parts.map(([label, v], i) => {
+            if (v <= 0) return '';
+            const share = v / gross * C;
+            const s = `<circle class="donut-seg s${i + 1}" r="${R}" cx="70" cy="70" stroke-dasharray="${Math.max(share - GAP, 0.5)} ${C}" stroke-dashoffset="${-offset}"><title>${label} ${moneyText(v, { compact: true })} · ${Math.round(v / gross * 100)}%</title></circle>`;
+            offset += share;
+            return s;
+        }).join('');
+        const donut = document.getElementById('netWorthDonut');
+        // First paint: a mask sweeps clockwise to "draw" the segments.
+        const reveal = !this._donutDrawn;
+        this._donutDrawn = true;
+        const mask = reveal ? `<defs><mask id="nwReveal"><circle class="donut-reveal" r="${R}" cx="70" cy="70" fill="none" stroke="#fff" stroke-width="16" stroke-dasharray="${C} ${C}" stroke-dashoffset="${C}"></circle></mask></defs>` : '';
+        if (donut) donut.innerHTML = `<svg viewBox="0 0 140 140" class="donut" aria-hidden="true">${mask}<g transform="rotate(-90 70 70)"><circle class="donut-track" r="${R}" cx="70" cy="70"></circle><g${reveal ? ' mask="url(#nwReveal)"' : ''}>${segs}</g></g></svg>`
+            + `<div class="donut-center"><span class="donut-label">Assets</span><span class="donut-value">${money(gross, { compact: true })}</span></div>`;
+        document.getElementById('netWorthParts').innerHTML = parts.map(([label, v, go], i) => v > 0
+            ? `<button type="button" class="alloc-row" data-go="${go}"><span class="swatch s${i + 1}" aria-hidden="true"></span><span class="alloc-name">${label}</span><span class="alloc-pct">${Math.round(v / gross * 100)}%</span><span class="alloc-val">${money(v, { compact: true })}</span></button>` : '').join('')
+            + (loans > 0 ? `<button type="button" class="alloc-row" data-go="loans"><span class="swatch swatch-loan" aria-hidden="true"></span><span class="alloc-name">Loans</span><span class="alloc-pct"></span><span class="alloc-val">${money(-loans, { compact: true })}</span></button>` : '');
+    }
+
+    renderHomeTiles(d) {
+        const box = document.getElementById('homeTiles');
+        if (!box) return;
+        const tiles = [];
+        if (d.stocks.length) {
+            const t = this.portfolioTotals(d.stocks);
+            tiles.push(kpi('Stocks P&amp;L', money(t.pnl, { signed: true, compact: true }), t.pnlPct != null ? pct(t.pnlPct, { signed: true }) : '', 'stocks', chipIcon('chart-candlestick', 'blue')));
+        }
+        const month = latestMonth(d.income_sheet);
+        if (month) tiles.push(kpi(esc(month.label), money(month.income - month.spending, { signed: true, compact: true }), `Income ${money(month.income, { compact: true })} · Spent ${money(month.spending, { compact: true })}`, 'income_sheet', chipIcon('arrow-left-right', 'green')));
+        const emiLoans = d.loans.filter(l => ['Active', 'Overdue'].includes(l.loan_status) && toNum(l.emi_amount));
+        if (emiLoans.length) tiles.push(kpi('EMIs', `${money(sum(emiLoans, l => l.emi_amount))}<span class="money__dec"> /mo</span>`, `${emiLoans.length} loan${emiLoans.length === 1 ? '' : 's'}`, 'loans', chipIcon('hand-coins', 'rose')));
+        const activePolicies = d.policies.filter(p => (p.policy_status || 'Active') === 'Active');
+        const life = sum(activePolicies, p => p.death_sum_assured);
+        const health = sum(activePolicies.filter(p => ['Health', 'Medical', 'Critical Illness'].includes(p.insurance_type)), p => p.sum_insured);
+        if (life || health) tiles.push(kpi(life ? 'Life cover' : 'Health cover', money(life || health, { compact: true }), life && health ? `Health ${money(health, { compact: true })}` : `${activePolicies.length} policies`, 'policies', chipIcon('shield', 'violet')));
+        box.innerHTML = tiles.join('');
+    }
+
+    // Due soon, from reminders plus dates already in the data (EMIs, card bills, expiries, maturities, leases).
+    // Due soon, from reminders plus dates already in the data (EMIs, card bills, expiries, maturities, leases).
+    renderUpcoming(d) {
+        const box = document.getElementById('upcomingReminders');
+        const items = this.computeUpcoming(d);
+        this.setDueBadge(items);
+        if (!box) return;
+        const shown = items.slice(0, 12);
+        if (!shown.length) { box.innerHTML = '<div class="list-empty">Nothing due in the next 30 days</div>'; return; }
+        box.innerHTML = shown.map((i, idx) => {
+            const when = `<span class="list-when${i.n < 0 ? ' neg' : i.n <= 7 ? ' warn' : ''}">${esc(relDay(i.date))}${i.n < 0 ? '<span class="sr-only"> (overdue)</span>' : ''}</span>`;
+            const meta = i.amount ? money(i.amount) : i.meta ? esc(i.meta) : '';
+            const actions = i.reminder
+                ? `<span class="up-actions"><button type="button" class="icon-btn icon-btn-sm" data-done="${esc(i.id)}" aria-label="Mark ${esc(i.title)} done">${icon('check')}</button>`
+                  + `<button type="button" class="icon-btn icon-btn-sm" data-snooze="${esc(i.id)}" aria-label="Move ${esc(i.title)} to tomorrow">${icon('alarm-clock')}</button></span>`
+                : '';
+            return `<div class="list-row up-row" style="--i:${idx}"><button type="button" class="list-main" data-peek="${i.table}:${esc(i.id)}">${chipIcon(...i.icon)}${when}<span class="list-title">${esc(i.title)}</span><span class="list-meta">${meta}</span></button>${actions}</div>`;
+        }).join('');
+    }
+
+
+    closeColumnFilter(returnFocus = true) {
+        const d = document.querySelector('.column-filter-dropdown');
+        if (!d) return false;
+        const trigger = document.querySelector(`#tableHead [data-filter="${d.dataset.field}"]`);
+        d.remove();
+        trigger?.setAttribute('aria-expanded', 'false');
+        if (returnFocus) trigger?.focus();
+        return true;
+    }
+
+    announce(text) {
+        const el = document.getElementById('srStatus');
+        if (el) el.textContent = text;
+    }
+
+    // Overlay focus management: the layer below goes inert; focus returns to the opener on close.
+    pushLayer(el) {
+        if (!el) return;
+        this._layers = this._layers || [];
+        if (this._layers.some(l => l.el === el)) return;
+        const below = this._layers.length ? this._layers[this._layers.length - 1].el : document.getElementById('appContainer');
+        this._layers.push({ el, below, opener: document.activeElement });
+        if (below) below.inert = true;
+    }
+
+    popLayer(el, fallback = null) {
+        const i = (this._layers || []).findIndex(l => l.el === el);
+        if (i < 0) return;
+        const [layer] = this._layers.splice(i, 1);
+        if (layer.below && !this._layers.some(l => l.below === layer.below)) layer.below.inert = false;
+        const opener = layer.opener?.isConnected && layer.opener !== document.body ? layer.opener : fallback;
+        opener?.focus?.({ preventScroll: true });
+    }
+
+    // Mobile drawer: expose state, move focus in on open and back to the menu button on close.
+    syncDrawer() {
+        const sidebar = document.getElementById('sidebar');
+        const btn = document.getElementById('mobileMenuBtn');
+        const main = document.querySelector('.main-container');
+        if (!sidebar || !btn) return;
+        const open = sidebar.classList.contains('open');
+        if (open === this._drawerOpen) return;
+        this._drawerOpen = open;
+        btn.setAttribute('aria-expanded', String(open));
+        if (main) main.inert = open;
+        if (open) (sidebar.querySelector('.nav-link.active') || sidebar.querySelector('.nav-link'))?.focus();
+        else if (sidebar.contains(document.activeElement) || document.activeElement === document.body) btn.focus({ preventScroll: true });
+    }
+
+    // Re-read and repaint whatever screen is showing (used after writes made outside apiRequest).
+    refreshCurrent() {
+        this._tableCache?.clear();
+        this._dashboardStatsCache = null;
+        if (this.currentSection === 'dashboard') this.renderHome();
+        else if (this.currentSection === 'family-tree') this.renderFamilyTree();
+        else if (this.tables[this.currentSection]) this.loadTable(this.currentSection);
+        this.updateDashboardStats();
+    }
+
+    toggleFormGroup(btn) {
+        const open = btn.getAttribute('aria-expanded') !== 'true';
+        btn.setAttribute('aria-expanded', String(open));
+        document.querySelectorAll(`#formFields .form-group[data-group="${btn.dataset.toggleGroup}"]`).forEach(n => n.classList.toggle('is-collapsed', !open));
+        if (open) document.querySelector(`#formFields .form-group[data-group="${btn.dataset.toggleGroup}"] .form-input`)?.focus();
+    }
+
+    async importRows(table, rows) {
+        const allowed = new Set(this.tables[table].fields.filter(f => f.type !== 'file').map(f => f.name));
+        let ok = 0, failed = 0;
+        for (const row of rows) {
+            const body = Object.fromEntries(Object.entries(row).filter(([k, v]) => allowed.has(k) && !isBlank(v) && typeof v !== 'object'));
+            if (!Object.keys(body).length) continue;
+            try { await this.apiRequest(`/api/${table}`, 'POST', body, { showLoader: false, quiet: true }); ok++; }
+            catch (e) { failed++; }
+        }
+        return { ok, failed };
+    }
+
+    finishImport(ok, failed) {
+        this.showToast(failed ? `Imported ${ok}, ${failed} failed` : `Imported ${ok}`, failed ? 'error' : 'success');
+        this.refreshCurrent();
+        const input = document.getElementById('importFileInput');
+        if (input) input.value = '';
+    }
+
+    // Files picked inside a form (e.g. card images) are uploaded once the record exists.
+    async uploadQueuedFiles(table, recordId) {
+        const files = (this.reminderFiles || []).map(f => f.file || f).filter(f => f instanceof File);
+        for (const file of files) {
+            try {
+                const data = await this.fileToBase64(file);
+                await this.apiRequest(`/files/upload/${table}/${recordId}`, 'POST', { name: file.name, type: file.type || 'application/octet-stream', size: file.size, data }, { showLoader: false });
+            } catch (e) {
+                console.error('Upload failed:', file.name, e);
+            }
+        }
+        this.reminderFiles = [];
+    }
+
+
+    // A money headline above each table (e.g. Properties: total value · on loan · rent/mo) — from SUMMARY.
+    renderTableSummary(tableName, rows) {
+        const box = document.getElementById('tableChartContainer');
+        const make = SUMMARY[tableName];
+        if (!box || !make || !(rows || []).length) return;
+        const tiles = make(rows, this);
+        box.style.display = 'block';
+        box.innerHTML = `<div class="kpis kpi-cards">${tiles.map(([label, value, delta]) =>
+            kpi(esc(label), typeof value === 'number' ? value.toLocaleString('en-IN') : value, delta || '')).join('')}</div><div id="tableChart"></div>`;
+    }
+
+    // ─── Cashflow: one bank account or card at a time, read like its passbook; "All banks" / "All cards" sum them up ───
+    // Banks and cards are never added together: a card bill paid from the bank is the same money as the card's purchases.
+    cashState() {
+        if (!this._cf) {
+            let pick = null;
+            try { pick = localStorage.getItem('lv-cf-pick'); } catch (e) { }
+            // `chosen`: nothing shows until a person is picked; the last account is remembered for when they are.
+            this._cf = { pick, period: '12m', ...NO_CASH_FILTER, all: false, chosen: false, want: null, more: {} };
+        }
+        return this._cf;
+    }
+
+    /** Every bank account (busiest first) and card (most spent first) found in the entries. Also gives each bank row the balance after it. */
+    cashAccounts() {
+        const source = this._originalTableData || [];
+        if (this._cashAccounts?.source === source) return this._cashAccounts;
+        const found = new Map();
+        for (const r of source) {
+            const c = cashOf(r);
+            if (!c.dated) continue;
+            const key = `${c.card ? 'c' : 'b'}:${c.where || NO_ACCOUNT}`;
+            (found.get(key) || found.set(key, { key, name: c.where || NO_ACCOUNT, card: c.card, balance: null, rows: [] }).get(key)).rows.push({ c, id: Number(r.id) });
+        }
+        const list = [...found.values()].map(a => {
+            a.rows.sort((x, y) => x.c.day < y.c.day ? -1 : x.c.day > y.c.day ? 1 : x.id - y.id);
+            a.cs = a.rows.map(x => x.c);
+            a.day = a.cs.at(-1).day;
+            // The newest printed balance, moved on by any entry added after it; then back through the older ones.
+            const at = a.card ? -1 : a.cs.findLastIndex(c => c.balance !== null);
+            if (at >= 0) {
+                a.balance = a.cs[at].balance + sum(a.cs.slice(at + 1), c => c.inn - c.out);
+                a.cs.reduceRight((after, c) => { c.after = after; return after - c.inn + c.out; }, a.balance);
+            }
+            delete a.rows;
+            return a;
+        }).sort((a, b) => (a.name === NO_ACCOUNT) - (b.name === NO_ACCOUNT) || (a.card && b.card ? sum(b.cs, c => c.out) - sum(a.cs, c => c.out) : b.cs.length - a.cs.length));
+        return this._cashAccounts = { source, list, banks: list.filter(a => !a.card), cards: list.filter(a => a.card) };
+    }
+
+    /** Every saved bank account and credit card under whoever holds it, with the statement accounts placed among them.
+     *  A statement account is matched to a saved one by its last 4 digits; one that matches none is the vault owner's (Self),
+     *  since that's whose statements get imported. */
+    cashHolders() {
+        const { list } = this.cashAccounts(), saved = this._cashSaved || { banks: [], cards: [] }, members = this._familyMembers || [];
+        const old = this._cashHolders;
+        if (old && old.list === list && old.saved === saved && old.members === members) return old;
+        const people = new Map();
+        const person = (id, name) => {
+            const m = isBlank(id) ? null : members.find(x => String(x.id) === String(id));
+            const label = m ? m.name : String(name ?? '').trim().replace(/\bhuf\b/gi, 'HUF');
+            const key = m ? `m${m.id}` : `n:${label.toLowerCase()}`;
+            return people.get(key) || people.set(key, { key, name: label || 'Holder not set', rel: m?.relationship || (/\bHUF\b/.test(label) ? 'HUF' : ''),
+                self: m?.relationship === 'Self', order: m ? Number(m.id) : 1e9, slots: [] }).get(key);
+        };
+        const slots = [];
+        for (const b of saved.banks) {
+            const no = last4(b.account_number);
+            if (no) slots.push({ card: false, bank: bankShort(b.bank_name), no, who: person(b.family_member_id, b.account_holder || b.name), off: false });
+        }
+        // Debit cards spend from their bank account, so only credit cards are accounts of their own.
+        for (const c of saved.cards) {
+            const no = last4(c.card_number);
+            if (no && /credit/i.test(c.card_type || '')) slots.push({ card: true, bank: bankShort(c.bank_name), no, who: person(c.family_member_id, c.card_holder_name), off: /expired|closed|block|inactive/i.test(c.status || '') });
+        }
+        const self = members.find(m => m.relationship === 'Self');
+        for (const a of list) {
+            const [, part, digits] = /^(.*?)\s*(\d{3,})$/.exec(a.name) || [null, a.name, ''];
+            const bank = bankShort(part), no = digits.slice(-4), same = (s) => s.bank.toLowerCase() === bank.toLowerCase();
+            const free = no ? slots.filter(s => !s.account && s.card === a.card && s.no === no) : [];
+            const slot = free.find(same) || free[0];
+            if (slot) { slot.account = a; continue; }
+            slots.push({ card: a.card, bank, no: digits, who: self ? person(self.id) : person(null, 'Other accounts'), off: false, account: a });
+        }
+        // With statements first, in the accounts' own order (busiest bank, most spent card); then the rest, expired last.
+        const rank = new Map(list.map((a, i) => [a, i]));
+        const order = (s) => s.account ? rank.get(s.account) : 1e6 + (s.off ? 1e3 : 0);
+        for (const s of slots) { s.name = s.account ? s.account.name : `${s.bank} ${s.no}`; s.who.slots.push(s); }
+        const holders = [...people.values()].filter(p => p.slots.length).map(p => {
+            p.slots.sort((x, y) => order(x) - order(y));
+            return Object.assign(p, { banks: p.slots.filter(s => !s.card), cards: p.slots.filter(s => s.card), live: p.slots.filter(s => s.account).length });
+        }).sort((a, b) => (b.live > 0) - (a.live > 0) || b.self - a.self || b.live - a.live || a.order - b.order || a.name.localeCompare(b.name));
+        return this._cashHolders = { list, saved, members, holders };
+    }
+
+    /** What is on screen: one account; one person's banks ('b@<person>') or cards ('c@<person>'); a person with no statements
+     *  ('p@<person>'); or everyone's banks ('b:') or cards ('c:'). `who` is the person it belongs to. Opens on the busiest bank account. */
+    cashPick() {
+        const { pick } = this.cashState(), { list, banks, cards } = this.cashAccounts(), { holders } = this.cashHolders();
+        const scope = /^([bcp])@(.+)$/.exec(pick || '');
+        const who = scope && holders.find(h => h.key === scope[2]);
+        if (who) {
+            const view = scope[1] === 'c' ? 'cards' : 'bank';
+            const names = scope[1] === 'p' ? [] : who[view === 'cards' ? 'cards' : 'banks'].filter(s => s.account).map(s => s.account.name);
+            if (scope[1] === 'p' ? !who.live : names.length) return { account: null, key: pick, view, who, names: new Set(names) };
+        }
+        const whole = (pick === 'b:' && banks.length) || (pick === 'c:' && cards.length);
+        const account = whole ? null : list.find(a => a.key === pick) || banks[0] || cards[0] || null;
+        return { account, key: account?.key || (whole ? pick : 'b:'), view: (account ? account.card : pick === 'c:') ? 'cards' : 'bank',
+            who: account ? holders.find(h => h.slots.some(s => s.account === account)) : null, names: null };
+    }
+
+    /** Where picking a person lands: their bank with the newest statement, else their top card, else their (empty) page.
+     *  '*' is the whole family. */
+    cashPersonPick(key) {
+        if (key === '*') return 'b:';
+        const p = this.cashHolders().holders.find(h => h.key === key);
+        if (!p) return null;
+        const newest = (list) => list.filter(s => s.account).map(s => s.account).sort((a, b) => a.day < b.day ? 1 : a.day > b.day ? -1 : 0)[0];
+        const first = newest(p.banks) || p.cards.find(s => s.account)?.account;
+        return first ? first.key : `p@${p.key}`;
+    }
+
+    /** A person named in the address, applied once the rows are loaded. */
+    cashTakeWant() {
+        const st = this.cashState();
+        if (st.chosen || !st.want) return;
+        const to = this.cashPersonPick(st.want);
+        st.want = null;
+        if (to) Object.assign(st, { chosen: true, pick: to });
+    }
+
+    /** Show one person (their newest bank first), or the chooser (null). `push` adds it to the browser history. */
+    setCashWho(key, { push = false } = {}) {
+        const st = this.cashState(), was = st.chosen ? this.cashPick().who?.key || '*' : null;
+        const to = key ? this.cashPersonPick(key) : null;
+        if (key && !to) return;
+        Object.assign(st, NO_CASH_FILTER, { chosen: !!key, bigAll: false, more: {} }, to ? { pick: to } : {});
+        if (push) history.pushState({ cf: 'who' }, '', key ? `#/income_sheet/@${encodeURIComponent(key)}` : '#/income_sheet');
+        this.activeFilters = {};
+        this.renderCashflow();
+        this.createTableHeaders(this.tables.income_sheet, 'income_sheet');
+        this.applyAllFilters();
+        document.querySelector('.main-content')?.scrollTo(0, 0);
+        // Focus follows: into the person's page, or back onto the tile you left.
+        (key ? document.querySelector('.cf-back') : [...document.querySelectorAll('.cf-person-card')].find(b => b.dataset.v === was))?.focus({ preventScroll: true });
+    }
+
+    /** The rows behind the current table: for cashflow, only those of the chosen account, period and filter. */
+    scopedRows() {
+        const rows = this._originalTableData || [];
+        if (this.currentTable !== 'income_sheet' || this._dataTable !== 'income_sheet') return rows;
+        if (!this.cashState().chosen) return [];
+        const { bucket, cat, flow, owner } = this.cashState();
+        const m = this.cashModel();
+        if (bucket === null && !cat && !flow && !owner) return m.rows;
+        const { side, id } = cashFlowKey(flow);
+        return m.rows.filter(r => {
+            const c = cashOf(r);
+            return (bucket === null || c[m.by] === bucket) && (!cat || c.category === cat) && (!owner || (c.out && cashOwner(c) === owner))
+                && (!side || (c[side] && (!id || c.name.toLowerCase() === id)));
+        });
+    }
+
+    /** The months a period covers for one set of entries. '12m' runs to its own latest entry, so it is never empty. */
+    cashSpan(cs, want) {
+        const last = cs.reduce((a, c) => Math.max(a, c.month), 0);
+        const first = cs.reduce((a, c) => c.dated ? Math.min(a, c.month) : a, last);
+        const years = [...new Set(cs.filter(c => c.dated).map(c => c.fy))].sort((a, b) => b - a);
+        const period = want === 'all' || years.includes(Number(want)) ? want : '12m';
+        const keep = period === 'all' ? () => true : period === '12m' ? c => c.month > last - 12 : c => c.fy === Number(period);
+        return { last, first, years, period, keep };
+    }
+
+    /** Totals for the chosen account and period; kept until the rows, the account or the period change. */
+    cashModel() {
+        const { period: want } = this.cashState();
+        const source = this._originalTableData || [];
+        const { key, view, account, who, names: scope } = this.cashPick();
+        const old = this._cashModel;
+        if (old && old.source === source && old.key === key && old.want === want && old.who === who) return old;
+
+        const mine = source.filter(r => { const c = cashOf(r), where = c.where || NO_ACCOUNT; return c.card === (view === 'cards') && (!account || where === account.name) && (!scope || scope.has(where)); });
+        const all = mine.map(cashOf);
+        const { last, first, years, period, keep } = this.cashSpan(all, want);
+        const rows = mine.filter(r => keep(cashOf(r)));
+        const cs = rows.map(cashOf);
+
+        const by = period === 'all' ? 'fy' : 'month';
+        // Months run from the first entry to the latest, so a half-covered year is neither padded nor averaged over 12.
+        const from = period === 'all' ? first : Math.max(first, period === '12m' ? last - 11 : Number(period) * 12 + 3);
+        const to = /^\d{4}$/.test(period) ? Math.min(Number(period) * 12 + 14, last) : last;
+        const start = period === 'all' ? years.at(-1) : from, end = period === 'all' ? years[0] : to;
+        const buckets = years.length ? Array.from({ length: end - start + 1 }, (_, i) => ({ id: start + i, income: 0, spending: 0, inn: 0, out: 0, paid: 0, close: null })) : [];
+        const cats = new Map(), places = new Map(), names = { inn: new Map(), out: new Map() };
+        for (const c of cs) {
+            const b = buckets[c[by] - start];
+            const bill = c.category === 'Card Bills' ? c.inn : 0;
+            if (b) { b.income += c.income; b.spending += c.spending; b.inn += c.inn; b.out += c.out; b.paid += bill; }
+            const t = cats.get(c.category) || cats.set(c.category, { name: c.category, group: c.group, inn: 0, out: 0, n: 0, own: 0 }).get(c.category);
+            t.inn += c.inn; t.out += c.out; t.n++;
+            const side = c.out ? 'out' : 'inn', id = c.name.toLowerCase();
+            const w = names[side].get(id) || names[side].set(id, { id, name: c.name, sub: c.category, value: 0, n: 0 }).get(id);
+            w.value += c[side]; w.n++;
+            if (view === 'cards') {
+                if (c.out && ['Personal', 'Common'].includes(c.owner)) t.own += c.out;
+                const p = places.get(c.where) || places.set(c.where, { name: c.where, spent: 0, paid: 0, refunds: 0, n: 0, split: { Personal: 0, Company: 0, Common: 0, Others: 0 }, count: {} }).get(c.where);
+                if (c.out) { const o = cashOwner(c); p.spent += c.out; p.n++; p.split[o] += c.out; p.count[o] = (p.count[o] || 0) + 1; }
+                else if (bill) p.paid += c.inn; else p.refunds += c.inn;
+            }
+        }
+        // Balance at the end of each month, walked back from the newest one; what is left is the opening balance.
+        let opening = null, closing = null;
+        if (account && account.balance !== null) {
+            closing = account.balance - sum(all.filter(c => c.month > to), c => c.inn - c.out);
+            opening = [...buckets].reverse().reduce((bal, b) => { b.close = bal; return bal - b.inn + b.out; }, closing);
+        }
+        const days = cs.map(c => c.day).filter(Boolean).sort();
+        return this._cashModel = { source, key, account, who, none: !!scope && !scope.size, view, want, period, last, years, months: to - from + 1, rows, by, buckets, opening, closing, days: [days[0], days.at(-1)],
+            cats: [...cats.values()], places: [...places.values()].sort((a, b) => b.spent - a.spent), names: { inn: [...names.inn.values()], out: [...names.out.values()] },
+            inn: sum(cs, c => c.inn), out: sum(cs, c => c.out), income: sum(cs, c => c.income), spending: sum(cs, c => c.spending), review: cs.filter(c => c.group === 'review') };
+    }
+
+    renderCashflow() {
+        const box = document.getElementById('tableChartContainer');
+        if (!box || this.currentTable !== 'income_sheet') return;
+        const some = !!this._originalTableData?.length;
+        box.style.display = some ? 'block' : 'none';
+        if (!some) { box.innerHTML = ''; return; }
+        if (!this.cashState().chosen) {
+            document.getElementById('tableSection')?.setAttribute('data-cf', 'none');
+            box.innerHTML = `<div class="cf">${this.cashChooseHtml()}</div>`;
+            window.refreshIcons?.();
+            return;
+        }
+        const m = this.cashModel(), { view, account } = m;
+        // The list shows the running balance for one bank account, and which account it was everywhere else.
+        document.getElementById('tableSection')?.setAttribute('data-cf', m.none ? 'none' : account && m.closing !== null ? 'passbook' : 'mixed');
+        this._cashTips = [];
+        const shown = `${m.key}|${m.period}`, entering = this._cashShown !== shown;
+        this._cashShown = shown;
+        const option = (v, label) => `<option value="${v}"${String(m.period) === String(v) ? ' selected' : ''}>${esc(label)}</option>`;
+        const day = (v) => esc(fmtDate(v, { year: 'always' }));
+        const [main, below] = m.none ? [`<section class="cf-panel cf-none"><p><b>No statements for ${esc(m.who.name)} yet.</b></p><p class="muted">Their accounts are listed above. Once a statement is imported, it shows here like the others.</p></section>`, '']
+            : account ? (view === 'cards' ? this.cashCardHtml(m) : this.cashBookHtml(m)) : (view === 'cards' ? this.cashCardsHtml(m) : this.cashBankHtml(m));
+        box.innerHTML = `<div class="cf${entering ? ' is-entering' : ''}">
+            <div class="cf-shell">
+                ${this.cashRailHtml(m)}
+                <div class="cf-main">
+                    <div class="cf-bar">
+                        <h2>${esc(m.none ? m.who.name : account ? account.name : view === 'cards' ? 'All cards' : 'All banks')}${m.days[0] ? ` <span class="muted">${day(m.days[0])} – ${day(m.days[1])}</span>` : ''}</h2>
+                        ${m.years.length ? `<select id="cfPeriod" class="input" aria-label="Period">${option('12m', `12 months to ${monthName(m.last)}`)}${m.years.map(y => option(y, fyName(y))).join('')}${option('all', 'All years')}</select>` : ''}
                     </div>
-                    <div style="margin-top: 16px; padding-top: 16px; border-top: 1px solid var(--color-border);">
-                        <span style="font-size: 14px; color: var(--color-text-secondary);">Total: ${files.length} file(s)</span>
+                    ${main}
+                </div>
+            </div>
+            ${below}
+            ${m.none ? '' : '<div id="cfBig"></div><div class="cf-list" id="cfList"></div>'}
+        </div>`;
+        this.markCashFilters();
+    }
+
+    /** One person's accounts, under a header that says whose they are and leads back to the chooser.
+     *  Banks then cards, newest-statement first; "All" at the end of a row; accounts with no statement folded away. */
+    cashRailHtml(m) {
+        const { holders } = this.cashHolders(), { period, more } = this.cashState();
+        const live = holders.filter(p => p.live);
+        const who = m.who || (live.length === 1 ? live[0] : null);
+        const spent = (a) => { const { keep } = this.cashSpan(a.cs, period); return sum(a.cs.filter(keep), c => c.out); };
+        const value = (a) => a.card ? spent(a) : a.balance;
+        const plural = (n, word) => `${n} ${word}${n === 1 ? '' : 's'}`;
+        const slots = (kind) => (who ? [who] : live).flatMap(p => p[kind]);
+        const acc = (s) => {
+            if (!s.account) return `<span class="cf-acc is-empty">${chipIcon(s.card ? 'credit-card' : 'landmark', 'slate')}<span class="cf-acc-name">${esc(s.name)}<small>${s.off ? 'Expired' : 'No statement'}</small></span></span>`;
+            const a = s.account, v = value(a);
+            return `<button type="button" class="cf-acc" data-cf-do="pick" data-v="${esc(a.key)}" aria-pressed="${a.key === m.key}">${chipIcon(s.card ? 'credit-card' : 'landmark', cashHue(a.name))}<span class="cf-acc-name">${esc(a.name)}<small>${a.card ? 'Spent' : esc(fmtDate(a.day, { year: 'always' }))}</small></span><b>${v === null ? '' : money(v, { compact: true })}</b></button>`;
+        };
+        const row = (kind, label, ico, allKey) => {
+            const list = slots(kind), on = list.filter(s => s.account), off = list.filter(s => !s.account);
+            if (!list.length) return '';
+            const accounts = on.map(s => s.account);
+            const known = accounts.filter(a => a.balance !== null);
+            const v = kind === 'cards' ? sum(accounts, spent) : known.length ? sum(known, a => a.balance) : null;
+            const all = accounts.length > 1 ? `<button type="button" class="cf-acc is-all" data-cf-do="pick" data-v="${esc(allKey)}" aria-pressed="${m.key === allKey}">${chipIcon(ico, 'slate')}<span class="cf-acc-name">${label === 'Banks' ? 'All banks' : 'All cards'}<small>${plural(accounts.length, kind === 'cards' ? 'card' : 'account')}</small></span><b>${v === null ? '' : money(v, { compact: true })}</b></button>` : '';
+            // With nothing imported, the saved accounts are all there is to show; otherwise they wait behind a toggle.
+            const open = !on.length || more[kind];
+            const toggle = on.length && off.length ? `<button type="button" class="link-btn cf-more-acc" data-cf-do="moreacc" data-v="${kind}" aria-expanded="${!!more[kind]}">${more[kind] ? 'Hide' : `+${off.length} without statement${off.length === 1 ? '' : 's'}`}</button>` : '';
+            return `<div class="cf-kind"><span class="cf-kind-name">${label}${on.length ? ` <span class="muted tabular">${on.length}</span>` : ''}</span><div class="cf-accs">${on.map(acc).join('')}${all}${open ? off.map(acc).join('') : ''}${toggle}</div></div>`;
+        };
+        const updated = (p) => { const days = p.slots.filter(s => s.account).map(s => s.account.day).sort(); return days.length ? `Updated ${fmtDate(days.at(-1), { year: 'always' })}` : 'No statements yet'; };
+        const face = who ? this.cashFace(who) : chipIcon('users', 'slate');
+        return `<nav class="cf-who" aria-label="Accounts of ${esc(who ? who.name : 'the family')}">
+                <div class="cf-head">
+                    <button type="button" class="cf-back" data-cf-do="people">${icon('chevron-left')}<span>People</span></button>
+                    <span class="cf-head-who">${face}<span class="cf-head-text"><b>${esc(who ? who.name : 'All family')}</b>${who?.rel ? `<span class="cf-rel">${esc(who.rel === 'HUF' ? 'Family (HUF)' : who.rel)}</span>` : ''}</span></span>
+                    <span class="cf-head-meta">${esc(who ? updated(who) : `${live.length} people`)}</span>
+                </div>
+                ${row('banks', 'Banks', 'landmark', who ? `b@${who.key}` : 'b:')}
+                ${row('cards', 'Cards', 'credit-card', who ? `c@${who.key}` : 'c:')}
+            </nav>`;
+    }
+
+    cashFace(p) {
+        return p.rel === 'HUF' ? chipIcon('house', 'amber') : chip(esc(initials(p.name)), genHue(p.rel), { round: true, text: true });
+    }
+
+    /** Before anything else: whose money? Family order, full names, no figures. */
+    cashChooseHtml() {
+        const { holders } = this.cashHolders(), live = holders.filter(p => p.live);
+        const ORDER = ['self', 'spouse', 'father', 'mother', 'son', 'daughter', 'brother', 'sister'];
+        const rank = (p) => p.rel === 'HUF' ? 99 : (i => i < 0 ? 50 : i)(ORDER.indexOf(String(p.rel).toLowerCase()));
+        const people = [...holders].sort((a, b) => rank(a) - rank(b) || a.order - b.order || a.name.localeCompare(b.name));
+        const plural = (n, word) => `${n} ${word}${n === 1 ? '' : 's'}`;
+        const newest = (p) => p.slots.filter(s => s.account).map(s => s.account.day).sort().at(-1);
+        const tile = (key, name, lead, meta, status, quiet) => `<button type="button" class="cf-person-card${quiet ? ' is-quiet' : ''}" data-cf-do="who" data-v="${esc(key)}">
+                ${lead}
+                <b class="cf-person-name">${esc(name)}</b>
+                <small class="cf-person-sub">${esc(meta)}</small>
+                <span class="cf-person-status">${esc(status)}</span>
+            </button>`;
+        return `<nav class="cf-who cf-choose" aria-label="Choose a person">
+                <h3>Choose a person</h3>
+                <div class="cf-people">
+                    ${people.map(p => tile(p.key, p.name, this.cashFace(p),
+                        [p.rel === 'HUF' ? 'Family (HUF)' : p.rel, p.banks.length && plural(p.banks.length, 'bank'), p.cards.length && plural(p.cards.length, 'card')].filter(Boolean).join(' · '),
+                        p.live ? `Updated ${fmtDate(newest(p), { year: 'always' })}` : 'No statements yet', !p.live)).join('')}
+                    ${live.length > 1 ? tile('*', 'All family', chipIcon('users', 'slate'), 'Every bank and card', `${live.length} people with statements`, false) : ''}
+                </div>
+            </nav>`;
+    }
+
+    /** Entries over ₹50,000 in what the list below shows (account, period and filters), newest first. */
+    cashBigHtml() {
+        const m = this.cashModel(), st = this.cashState(), LIMIT = 8;
+        const big = this.scopedRows().map(r => ({ id: r.id, c: cashOf(r) })).filter(x => x.c.amount > CASH_BIG)
+            .sort((a, b) => a.c.day < b.c.day ? 1 : a.c.day > b.c.day ? -1 : Number(b.id) - Number(a.id));
+        const title = `Over ${moneyText(CASH_BIG)}`;
+        if (!big.length) return `<section class="cf-panel cf-big"><h3><span>${title}</span></h3><p class="list-empty">No entries over ${moneyText(CASH_BIG)}</p></section>`;
+        const inn = sum(big, x => x.c.inn), out = sum(big, x => x.c.out), shown = st.bigAll || big.length <= LIMIT + 1 ? big : big.slice(0, LIMIT);
+        return `<section class="cf-panel cf-big">
+            <h3><span>${title} <span class="muted tabular">${big.length.toLocaleString('en-IN')}</span></span><span class="cf-big-sum">${inn ? `<span>In ${money(inn, { compact: true, signed: true })}</span>` : ''}${out ? `<span>Out ${money(-out, { compact: true, signed: true })}</span>` : ''}</span></h3>
+            <div class="cf-big-list">${shown.map(({ id, c }) => `<button type="button" class="cf-big-row" data-peek="income_sheet:${esc(id)}">
+                <span class="cf-big-day">${esc(fmtDate(c.day, { year: 'always' }))}</span>
+                <span class="cf-big-name">${esc(c.name)}<small>${esc(c.category)}${!m.account && c.where ? ` · ${esc(c.where)}` : ''}</small></span>
+                <span class="cf-big-amt">${money(c.inn || -c.out, { signed: true })}</span></button>`).join('')}</div>
+            ${shown.length < big.length || st.bigAll ? `<button type="button" class="link-btn cf-more" data-cf-do="bigall" aria-expanded="${!!st.bigAll}">${st.bigAll ? 'Show less' : `Show all ${big.length.toLocaleString('en-IN')}`}</button>` : ''}
+        </section>`;
+    }
+
+    // One bank account: opening + in − out = balance, then the same month by month, then who was on the other side.
+    cashBookHtml(m) {
+        const day = (v) => esc(fmtDate(v, { year: 'always' }));
+        const count = (list) => { const n = sum(list, w => w.n); return `${n.toLocaleString('en-IN')} entr${n === 1 ? 'y' : 'ies'}`; };
+        const known = m.closing !== null;
+        const tiles = [this.cashFlowKpi('inn|', 'Money in', this.cashMoney(m.inn, { signed: true }), count(m.names.inn)), this.cashFlowKpi('out|', 'Money out', this.cashMoney(-m.out), count(m.names.out))];
+        if (known) { tiles.unshift(kpi('Opening balance', this.cashMoney(m.opening), day(m.days[0]))); tiles.push(kpi('Balance', this.cashMoney(m.closing), day(m.days[1]))); }
+        else tiles.push(kpi('Net', this.cashMoney(m.inn - m.out, { signed: true })));
+        return [`<div class="kpis kpi-cards cf-n${tiles.length}">${tiles.join('')}</div>
+            ${this.cashMonths(m, [['Money in', 'inn', 's3'], ['Money out', 'out', 's2'], ...(known ? [['Balance', 'close']] : [])])}`,
+            `<div class="cf-grid cf-even">${this.cashWho('Money in from', m.names.inn, m.inn, 's3', 'inn')}${this.cashWho('Money out to', m.names.out, m.out, 's2', 'out')}</div>`];
+    }
+
+    // One card: spent, refunded and paid, who it was for, then where.
+    cashCardHtml(m) {
+        const p = m.places[0] || { spent: 0, paid: 0, refunds: 0, n: 0, split: {}, count: {} };
+        const owners = Object.entries(p.split).map(([name, value]) => ({ name, value, n: p.count[name] || 0 }));
+        return [`<div class="kpis kpi-cards cf-n3">${this.cashFlowKpi('out|', 'Spent', this.cashMoney(p.spent), `${p.n.toLocaleString('en-IN')} purchase${p.n === 1 ? '' : 's'}`)}${kpi('Refunded', this.cashMoney(p.refunds))}${kpi('Paid', this.cashMoney(p.paid))}</div>
+            <section class="cf-panel"><h3>Who it was for</h3>${this.cashBars(owners, p.spent, 's1', 'spending', { act: 'owner' })}</section>
+            ${this.cashMonths(m, [['Spent', 'out', 's2'], ['Paid', 'paid', 's3']])}`,
+            `<div class="cf-grid cf-even">${this.cashWho('Spent at', m.names.out, p.spent, 's2', 'out')}<section class="cf-panel"><h3>Spent on</h3>${this.cashBars(m.cats.map(c => ({ ...c, value: c.out })), p.spent, 's2', 'spending')}</section></div>`];
+    }
+
+    cashFlowKpi(flow, label, value, delta) {
+        return `<button type="button" class="kpi" data-cf-do="flow" data-v="${flow}"><span class="kpi-label">${label}</span><span class="kpi-value">${value}</span><span class="kpi-delta">${delta}</span></button>`;
+    }
+
+    cashWho(title, list, total, tone, side) {
+        return `<section class="cf-panel"><h3>${title}<span class="cf-sum">${money(total, { compact: true })}</span></h3>${this.cashBars(list, total, tone, side === 'inn' ? 'money in' : 'money out', { act: 'flow', value: (c) => `${side}|${c.id}` })}</section>`;
+    }
+
+    /** Month by month (or year by year), newest first, with a bar beside each amount. A row filters the list. */
+    cashMonths(m, cols) {
+        const max = Math.max(1, ...m.buckets.flatMap(b => cols.filter(c => c[2]).map(([, k]) => b[k])));
+        const cell = (b, [, k, tone]) => !tone ? `<td><b>${this.cashMoney(b[k])}</b></td>`
+            : `<td><span class="cf-cell"><span class="cf-track" aria-hidden="true"><i class="${tone}" style="width:${(b[k] / max * 100).toFixed(2)}%"></i></span><span>${b[k] ? this.cashMoney(b[k]) : '<span class="muted">—</span>'}</span></span></td>`;
+        return `<section class="cf-panel cf-months-box"><table class="cf-moved cf-months"><thead><tr><th scope="col">${m.by === 'fy' ? 'Year' : 'Month'}</th>${cols.map(([label]) => `<th scope="col">${label}</th>`).join('')}</tr></thead><tbody>
+            ${[...m.buckets].reverse().map(b => `<tr data-cf-do="bucket" data-v="${b.id}"><th scope="row"><button type="button" data-cf-do="bucket" data-v="${b.id}">${esc(m.by === 'fy' ? fyName(b.id) : monthName(b.id))}</button></th>${cols.map(c => cell(b, c)).join('')}</tr>`).join('')}</tbody></table></section>`;
+    }
+
+    cashBankHtml(m) {
+        const perMonth = (v) => v ? `${money(v / m.months, { compact: true })} / month` : '';
+        const left = m.income - m.spending;
+        const n = m.review.length;
+        const of = (g) => m.cats.filter(c => c.group === g);
+        const spent = of('spending').map(c => ({ ...c, value: c.out - c.inn }));
+        const earned = of('income').map(c => ({ ...c, value: c.inn - c.out }));
+        const moved = of('moved').sort((a, b) => (b.inn + b.out) - (a.inn + a.out));
+        const review = `<${n ? 'button type="button" data-cf-do="cat" data-v="Unclassified"' : 'div'} class="kpi${n ? ' cf-review' : ''}"><span class="kpi-label">To review</span><span class="kpi-value">${n.toLocaleString('en-IN')}</span>`
+            + `<span class="kpi-delta">${n ? `<span>In ${money(sum(m.review, c => c.inn), { compact: true })}</span> <span>Out ${money(sum(m.review, c => c.out), { compact: true })}</span>` : ''}</span></${n ? 'button' : 'div'}>`;
+        return [`<div class="kpis kpi-cards">${kpi('Income', this.cashMoney(m.income), perMonth(m.income))}${kpi('Spending', this.cashMoney(m.spending), perMonth(m.spending))}${kpi('Left over', this.cashMoney(left, { signed: true }), m.income > 0 ? `${Math.round(left / m.income * 100)}% of income`.replace('-', MINUS) : '')}${review}</div>
+            <section class="cf-panel"><h3>Income and spending<span class="cf-legend"><span><i class="swatch s3"></i>Income</span><span><i class="swatch s2"></i>Spending</span></span></h3>${this.cashColumns(m)}</section>`,
+            `<div class="cf-grid cf-three">
+                <section class="cf-panel"><h3>Where it came from</h3>${this.cashBars(earned, m.income, 's3', 'income')}</section>
+                <section class="cf-panel"><h3>Where it went</h3>${this.cashBars(spent, m.spending, 's2', 'spending')}</section>
+                <section class="cf-panel"><h3>Money moved</h3>${moved.length ? `<table class="cf-moved"><thead><tr><th scope="col"><span class="sr-only">Category</span></th><th scope="col">In</th><th scope="col">Out</th><th scope="col">Net</th></tr></thead><tbody>
+                    ${moved.map(c => `<tr data-cf-do="cat" data-v="${esc(c.name)}"><th scope="row"><button type="button" data-cf-do="cat" data-v="${esc(c.name)}">${esc(c.name)}</button></th><td>${c.inn ? money(c.inn, { compact: true }) : '<span class="muted">—</span>'}</td><td>${c.out ? money(c.out, { compact: true }) : '<span class="muted">—</span>'}</td><td><b>${money(c.inn - c.out, { compact: true })}</b></td></tr>`).join('')}</tbody></table>` : '<p class="list-empty">Nothing moved</p>'}</section>
+            </div>`];
+    }
+
+    cashCardsHtml(m) {
+        const t = (k) => sum(m.places, p => p[k]);
+        const owner = (k) => sum(m.places, p => p.split[k]);
+        const spent = t('spent'), refunds = t('refunds'), own = owner('Personal') + owner('Common');
+        const share = (v) => spent ? `${Math.round(v / spent * 100)}% of spend` : '';
+        const buys = t('n');
+        return [`<div class="kpis kpi-cards">${kpi('Spent', this.cashMoney(spent), `${buys.toLocaleString('en-IN')} purchase${buys === 1 ? '' : 's'}`)}${kpi('Personal', this.cashMoney(owner('Personal')), share(owner('Personal')))}${kpi('Company', this.cashMoney(owner('Company')), share(owner('Company')))}${kpi('Paid', this.cashMoney(t('paid')), refunds ? `${money(refunds)} refunded` : '')}</div>
+            <div class="cf-cards">${m.places.map((p, i) => this.cashCardTile(p, i)).join('')}</div>`,
+            `<section class="cf-panel"><h3>Personal and common spending</h3><div class="cf-two">${this.cashBars(m.cats.filter(c => c.own).map(c => ({ ...c, value: c.own })), own, 's1', 'personal and common spending')}</div></section>`];
+    }
+
+    cashCardTile(p, i) {
+        const no = p.name.split(' ').at(-1), bank = p.name.slice(0, -no.length).trim() || p.name;
+        const hue = cashHue(p.name);
+        const parts = Object.entries(p.split).map(([k, v], j) => [k, v, `s${j + 1}`]).filter(x => x[1] > 0);
+        const tip = this.cashTip(p.name, [...parts.map(([k, v, cls]) => [k, moneyText(v), cls]), ['Paid', moneyText(p.paid)], ...(p.refunds ? [['Refunded', moneyText(p.refunds)]] : [])]);
+        return `<button type="button" class="cf-card c-${hue}" data-cf-do="pick" data-v="c:${esc(p.name)}" style="--i:${i}"${tip}>
+            <span class="cf-card-top">${chipIcon('credit-card', hue)}<b>${esc(bank)}</b><span class="tabular">•••• ${esc(no)}</span></span>
+            <span class="cf-card-nums"><span><span class="kpi-label">Spent</span><b>${money(p.spent, { compact: true })}</b></span><span><span class="kpi-label">Paid</span><b>${money(p.paid, { compact: true })}</b></span></span>
+            <span class="cf-split">${parts.map(([, v, cls]) => `<i class="${cls}" style="flex-grow:${v}"></i>`).join('')}</span>
+            <span class="cf-keys">${parts.map(([k, v, cls]) => `<span><i class="swatch ${cls}"></i>${k} <b>${money(v, { compact: true })}</b></span>`).join('')}</span>
+        </button>`;
+    }
+
+    // Full rupees where there is room, lakh/crore on phones.
+    cashMoney(v, o = {}) {
+        return `<span class="full">${money(v, o)}</span><span class="compact">${money(v, { ...o, compact: true })}</span>`;
+    }
+
+    /** Registers a tooltip: title and [label, value, swatch?] lines. Returns the attributes for its element. */
+    cashTip(title, lines) {
+        this._cashTips.push([title, lines]);
+        return ` data-tip="${this._cashTips.length - 1}" aria-label="${esc(`${title}: ${lines.map(([l, v]) => `${l} ${v}`).join(', ')}`)}"`;
+    }
+
+    cashColumns(m) {
+        const top = Math.max(0, ...m.buckets.flatMap(b => [b.income, b.spending]));
+        if (!top) return '<p class="list-empty">No income or spending</p>';
+        const rough = top / 4, mag = 10 ** Math.floor(Math.log10(rough));
+        const step = [1, 2, 2.5, 5, 10].find(k => k * mag >= rough) * mag;
+        const max = Math.ceil(top / step - 1e-9) * step;
+        const axis = (v) => v >= 1e7 ? `${+(v / 1e7).toFixed(2)} Cr` : v >= 1e5 ? `${+(v / 1e5).toFixed(2)} L` : v >= 1e4 ? `${+(v / 1e3).toFixed(1)}K` : v.toLocaleString('en-IN');
+        const ticks = Array.from({ length: Math.round(max / step) + 1 }, (_, i) => i * step);
+        const height = (v) => v > 0 ? `max(2px, ${(v / max * 100).toFixed(2)}%)` : '0';
+        const year = m.by === 'fy';
+        return `<div class="cf-chart" role="group" aria-label="Income and spending by ${year ? 'year' : 'month'}">
+            <div class="cf-axis" aria-hidden="true">${ticks.map(v => `<span style="bottom:${v / max * 100}%">${v ? '₹' : ''}${axis(v)}</span>`).join('')}</div>
+            <div class="cf-plot"><div class="cf-lines" aria-hidden="true">${ticks.map(v => `<i style="bottom:${v / max * 100}%"></i>`).join('')}</div>
+                ${m.buckets.map((b, i) => {
+            const full = year ? fyName(b.id) : monthName(b.id);
+            const tip = this.cashTip(full, [['Income', moneyText(b.income), 's3'], ['Spending', moneyText(b.spending), 's2'], ['Left over', moneyText(b.income - b.spending)]]);
+            const small = year ? '' : i === 0 || b.id % 12 === 0 ? Math.floor(b.id / 12) : '';
+            return `<button type="button" class="cf-col" data-cf-do="bucket" data-v="${b.id}" style="--i:${i}"${tip}><span class="cf-cols"><i class="s3" style="height:${height(b.income)}"></i><i class="s2" style="height:${height(b.spending)}"></i></span><span class="cf-x">${year ? `${String(b.id).slice(2)}–${String(b.id + 1).slice(2)}` : esc(monthName(b.id, { month: 'short' }).slice(0, 3))}${small ? `<small>${small}</small>` : ''}</span></button>`;
+        }).join('')}</div></div>`;
+    }
+
+    cashBars(items, total, tone, what, { act = 'cat', value = (c) => c.name } = {}) {
+        const list = items.filter(c => Math.abs(c.value) >= 0.5).sort((a, b) => b.value - a.value);
+        if (!list.length) return `<p class="list-empty">No ${what}</p>`;
+        const max = Math.max(list[0].value, 1), LIMIT = 8;
+        const extra = list.length > LIMIT + 1;
+        return `<div class="cf-bars${extra && !this._cf.all ? ' is-short' : ''}${act === 'flow' ? ' is-names' : ''}">${list.map((c, i) => {
+            const pctOf = total > 0 ? ` · ${(c.value / total * 100).toFixed(c.value / total < .1 ? 1 : 0)}%`.replace('-', MINUS) : '';
+            return `<button type="button" class="cf-bar-row${extra && i >= LIMIT ? ' is-extra' : ''}" data-cf-do="${act}" data-v="${esc(value(c))}" style="--i:${Math.min(i, 12)}"${this.cashTip(c.name, [[`${c.n.toLocaleString('en-IN')} entr${c.n === 1 ? 'y' : 'ies'}${pctOf}`, moneyText(c.value), tone]])}>`
+                + `<span class="cf-bar-name">${esc(c.name)}${c.sub ? ` <small>${esc(c.sub)}</small>` : ''}</span><span class="cf-track"><i class="${tone}" style="width:${Math.max(0, c.value / max * 100).toFixed(2)}%"></i></span><span class="cf-bar-val">${money(c.value, { compact: true })}</span></button>`;
+        }).join('')}${extra ? `<button type="button" class="link-btn cf-more" data-cf-do="more" aria-expanded="${this._cf.all}">${this._cf.all ? 'Show less' : `${(list.length - LIMIT).toLocaleString('en-IN')} more`}</button>` : ''}</div>`;
+    }
+
+    showCashTip(el) {
+        let t = document.getElementById('cfTip');
+        const data = el && this._cashTips?.[el.dataset.tip];
+        if (!data) { if (t) t.hidden = true; return; }
+        if (!t) { t = document.createElement('div'); t.id = 'cfTip'; t.className = 'cf-tip'; t.setAttribute('aria-hidden', 'true'); document.body.appendChild(t); }
+        t.innerHTML = `<b>${esc(data[0])}</b>${data[1].map(([l, v, cls]) => `<span class="cf-tip-row">${cls ? `<i class="${cls}"></i>` : '<i></i>'}<b>${esc(v)}</b><span>${esc(l)}</span></span>`).join('')}`;
+        t.hidden = false;
+        const r = el.getBoundingClientRect(), w = t.offsetWidth, h = t.offsetHeight;
+        t.style.left = `${Math.max(8, Math.min(r.left + r.width / 2 - w / 2, window.innerWidth - w - 8))}px`;
+        t.style.top = `${r.top - h - 8 > 8 ? r.top - h - 8 : r.bottom + 8}px`;
+    }
+
+    // Filters only touch the list and the pressed marks: the charts stay as drawn.
+    markCashFilters() {
+        const st = this.cashState(), m = this.cashModel();
+        document.querySelectorAll('#tableChartContainer [data-cf-do="bucket"], #tableChartContainer [data-cf-do="cat"], #tableChartContainer [data-cf-do="flow"], #tableChartContainer [data-cf-do="owner"]').forEach(el => {
+            const on = String(st[el.dataset.cfDo]) === el.dataset.v;
+            if (el.tagName === 'TR') el.classList.toggle('is-on', on); else el.setAttribute('aria-pressed', String(on));
+        });
+        const head = document.getElementById('cfList');
+        if (!head) { window.refreshIcons?.(); return; }
+        const { side, id } = cashFlowKey(st.flow);
+        const way = m.view === 'cards' ? 'Spent' : side === 'inn' ? 'Money in' : 'Money out';
+        const flow = side && (id ? `${way} · ${m.names[side].find(w => w.id === id)?.name || id}` : way);
+        const chips = [['bucket', st.bucket === null ? '' : m.by === 'fy' ? fyName(st.bucket) : monthName(st.bucket), st.bucket], ['cat', st.cat, st.cat], ['flow', flow, st.flow], ['owner', st.owner, st.owner]].filter(c => c[1]);
+        const big = document.getElementById('cfBig');
+        if (big) big.innerHTML = this.cashBigHtml();
+        head.innerHTML = `<h3>Entries <span class="muted tabular" id="cfCount">${(this.filteredData?.length || 0).toLocaleString('en-IN')}</span></h3>${chips.map(([k, label, v]) => `<button type="button" class="cf-chip" data-cf-do="${k}" data-v="${esc(v)}" aria-label="Remove filter ${esc(label)}">${esc(label)}${icon('x')}</button>`).join('')}${chips.length > 1 ? '<button type="button" class="link-btn" data-cf-do="clear">Clear all</button>' : ''}`;
+        window.refreshIcons?.();
+    }
+
+    setCashFilter(next = NO_CASH_FILTER) {
+        Object.assign(this.cashState(), next);
+        this.markCashFilters();
+    }
+
+    setCashPick(key, fromSelect = false, force = false) {
+        if (!force && key === this.cashPick().key) return;
+        Object.assign(this.cashState(), { pick: key, ...NO_CASH_FILTER, bigAll: false });
+        try { localStorage.setItem('lv-cf-pick', key); } catch (e) { }
+        this.activeFilters = {};
+        this.renderCashflow();
+        this.createTableHeaders(this.tables.income_sheet, 'income_sheet');
+        this.applyAllFilters();
+        document.querySelector('.main-content')?.scrollTo(0, 0);
+        (fromSelect ? document.getElementById('cfAccount') : [...document.querySelectorAll('.cf-acc')].find(b => b.dataset.v === key))?.focus({ preventScroll: true });
+    }
+
+    setCashPeriod(v) {
+        Object.assign(this.cashState(), { period: v, bucket: null, bigAll: false });
+        this.renderCashflow();
+        this.applyAllFilters();
+        document.getElementById('cfPeriod')?.focus();
+    }
+
+    onCashflowClick(el) {
+        const st = this.cashState(), what = el.dataset.cfDo, v = el.dataset.v;
+        if (what === 'pick') { this.setCashPick(v); return; }
+        if (what === 'who') { this.setCashWho(v, { push: true }); return; }
+        if (what === 'people') {
+            if (history.state?.cf === 'who') history.back();
+            else { history.replaceState(null, '', '#/income_sheet'); this.setCashWho(null); }
+            return;
+        }
+        if (what === 'moreacc') {
+            st.more = { ...st.more, [v]: !st.more[v] };
+            this.renderCashflow();
+            document.querySelector(`.cf-more-acc[data-v="${v}"]`)?.focus({ preventScroll: true });
+            return;
+        }
+        if (what === 'bigall') {
+            st.bigAll = !st.bigAll;
+            const box = document.getElementById('cfBig');
+            if (box) { box.innerHTML = this.cashBigHtml(); box.querySelector('[data-cf-do="bigall"]')?.focus({ preventScroll: true }); }
+            return;
+        }
+        if (what === 'more') {
+            st.all = !st.all;
+            const list = el.closest('.cf-bars');
+            list.classList.toggle('is-short', !st.all);
+            el.setAttribute('aria-expanded', String(st.all));
+            el.textContent = st.all ? 'Show less' : `${list.querySelectorAll('.is-extra').length} more`;
+            return;
+        }
+        const value = what === 'bucket' ? Number(v) : v;
+        const on = what !== 'clear' && st[what] !== value;
+        this.setCashFilter(what === 'clear' ? undefined : { [what]: on ? value : null });
+        this.applyAllFilters();
+        const head = document.getElementById('cfList'), view = document.querySelector('.main-content');
+        if (on && head && view && head.getBoundingClientRect().top > view.getBoundingClientRect().bottom - 160) {
+            head.scrollIntoView({ block: 'start', behavior: matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth' });
+        }
+    }
+
+    // Today's biggest moves in the portfolio (needs live quotes; hidden otherwise).
+    renderMovers(d) {
+        const card = document.getElementById('moversCard');
+        const box = document.getElementById('homeMovers');
+        if (!card || !box) return;
+        const rows = (d.stocks || []).filter(r => r.status !== 'Sold').map(r => ({ r, c: this._stockCalc(r) })).filter(x => x.c.changePct != null);
+        card.hidden = rows.length === 0;
+        if (!rows.length) return;
+        rows.sort((a, b) => b.c.changePct - a.c.changePct);
+        const up = rows.filter(x => x.c.changePct > 0).slice(0, 3);
+        const down = rows.filter(x => x.c.changePct < 0).slice(-3).reverse();
+        box.innerHTML = [...up, ...down].map(({ r, c }, idx) =>
+            `<button type="button" class="list-row mover" style="--i:${idx}" data-peek="stocks:${esc(r.id)}">${chipText(c.symbol, 'blue')}<span class="list-title"><b>${esc(c.symbol)}</b> <span class="muted">${esc(this.stockDisplayName(r))}</span></span><span class="list-meta">${money(c.price, { dec: 2 })}</span><span class="delta-pill ${c.changePct >= 0 ? 'pos' : 'neg'}">${pct(c.changePct, { signed: true })}</span></button>`
+        ).join('');
+    }
+
+    renderHomeFamily(d) {
+        const card = document.getElementById('familyCard');
+        const box = document.getElementById('homeFamily');
+        if (!card || !box) return;
+        const members = (d.family_members || []).filter(m => m.is_alive !== false && m.is_alive !== 'No');
+        card.hidden = members.length === 0;
+        box.innerHTML = members.slice(0, 10).map(m =>
+            `<button type="button" class="fam-chip" data-member="${esc(m.id)}" title="${esc(m.name)}${m.relationship ? ` · ${esc(m.relationship)}` : ''}">${chip(esc(initials(m.name)), genHue(m.relationship), { round: true, text: true })}<span>${esc(String(m.name || '').split(/\s+/)[0])}</span></button>`
+        ).join('');
+    }
+
+
+    // Counts a value up on first open (ease-out, ~1s); follows target() if it changes mid-flight.
+    countUp(el, target, fmt, ms = 1100) {
+        if (matchMedia('(prefers-reduced-motion: reduce)').matches) { el.innerHTML = fmt(target()); return; }
+        this._counting = true;
+        const t0 = performance.now();
+        const step = (t) => {
+            const p = Math.min(1, (t - t0) / ms);
+            el.innerHTML = fmt(target() * (1 - Math.pow(1 - p, 3)));
+            if (p < 1) requestAnimationFrame(step); else this._counting = false;
+        };
+        requestAnimationFrame(step);
+    }
+
+
+    // Everything due soon: your reminders plus dates already in the data. Overdue reminders always show;
+    // derived items show from 7 days late to 30 days ahead. Returns items sorted by days from today (n).
+    computeUpcoming(d) {
+        const items = [];
+        const pending = (d.reminders || []).filter(r => ['Pending', 'Active'].includes(r.status));
+        pending.forEach(r => items.push({ date: r.reminder_date, title: r.title, table: 'reminders', id: r.id, reminder: true, icon: ['bell', 'amber'] }));
+        const linked = new Set(pending.filter(r => r.related_table && r.related_record_id).map(r => `${r.related_table}:${r.related_record_id}`));
+        const add = (table, r, date, title, amount = null, ico = ['calendar', 'slate'], meta = '') => {
+            if (date && !linked.has(`${table}:${r.id}`)) items.push({ date, title, amount, table, id: r.id, icon: ico, meta });
+        };
+
+        // Loans: next EMI (stored, or the next monthly date from the start day) and the final EMI.
+        (d.loans || []).filter(l => ['Active', 'Overdue'].includes(l.loan_status)).forEach(l => {
+            let next = l.next_payment_date;
+            const start = parseDate(l.loan_start_date);
+            if ((!next || daysFromToday(next) < -7) && start) next = nextDayOfMonth(start.getDate());
+            add('loans', l, next, `${l.name} EMI`, l.emi_amount, ['hand-coins', 'rose']);
+            add('loans', l, l.loan_end_date, `${l.name} last EMI`, null, ['flag', 'rose']);
+        });
+        // Cards: credit bill day and expiry.
+        (d.cards || []).filter(c => c.card_type === 'Credit' && !isBlank(c.payment_due_date) && (c.status || 'Active') === 'Active')
+            .forEach(c => add('cards', c, nextDayOfMonth(c.payment_due_date), `${c.bank_name || 'Card'} bill due`, null, ['credit-card', 'violet']));
+        (d.cards || []).forEach(c => add('cards', c, c.expiry_date, `${c.bank_name || 'Card'} card expires`, null, ['credit-card', 'violet']));
+        // Insurance: next premium from the last payment + its cadence, and maturity.
+        const cadence = { Monthly: 1, Quarterly: 3, 'Half-yearly': 6, Annual: 12 };
+        (d.policies || []).filter(p => (p.policy_status || 'Active') === 'Active').forEach(p => {
+            const last = parseDate(p.policy_last_payment_date), step = cadence[p.premium_mode];
+            if (last && step) {
+                const due = new Date(last);
+                for (let i = 0; i < 600; i++) { due.setMonth(due.getMonth() + step); if (daysFromToday(due) >= -7) break; }
+                add('policies', p, due, `${p.name} premium`, p.premium_amount, ['shield', 'violet']);
+            }
+            add('policies', p, p.date_of_maturity, `${p.name} matures`, null, ['shield-check', 'violet']);
+        });
+        // Assets and property dates.
+        (d.assets || []).forEach(a => {
+            add('assets', a, a.warranty_expiry_date, `${a.name} warranty ends`, null, ['package', 'amber']);
+            add('assets', a, a.insurance_expiry_date, `${a.name} insurance ends`, null, ['package', 'amber']);
+        });
+        (d.properties || []).forEach(p => add('properties', p, p.rent_agreement_end_date, `${p.name} lease ends`, null, ['house', 'green']));
+        // Family birthdays.
+        const today = new Date(); today.setHours(0, 0, 0, 0);
+        (d.family_members || []).filter(m => m.is_alive !== false && m.is_alive !== 'No').forEach(m => {
+            const b = parseDate(m.date_of_birth);
+            if (!b) return;
+            const next = new Date(today.getFullYear(), b.getMonth(), b.getDate());
+            if (next < today) next.setFullYear(today.getFullYear() + 1);
+            const first = String(m.name || '').split(/\s+/)[0];
+            const self = (m.relationship || '').toLowerCase() === 'self';
+            add('family_members', m, next, self ? 'Your birthday' : `${first}'s birthday`, null, ['cake', 'rose'], `turns ${next.getFullYear() - b.getFullYear()}`);
+        });
+
+        return items
+            .map(i => ({ ...i, n: daysFromToday(i.date) }))
+            .filter(i => i.n !== null && i.n <= 30 && (i.reminder || i.n >= -7))
+            .sort((a, b) => a.n - b.n);
+    }
+
+    // Home nav badge: things due within 7 days (red when anything is overdue).
+    setDueBadge(items) {
+        const badge = document.getElementById('dueBadge');
+        if (!badge) return;
+        const soon = items.filter(i => i.n <= 7).length;
+        const late = items.filter(i => i.n < 0).length;
+        badge.hidden = soon === 0;
+        badge.textContent = soon;
+        badge.classList.toggle('is-overdue', late > 0);
+        badge.setAttribute('aria-label', `${soon} due this week${late ? `, ${late} overdue` : ''}`);
+    }
+
+    async refreshDueBadge() {
+        if (!window.dashboardAuth?.token) return;
+        const names = ['reminders', 'loans', 'cards', 'policies', 'assets', 'properties', 'family_members'];
+        const rows = await Promise.all(names.map(n => this.getTableData(n)));
+        this.setDueBadge(this.computeUpcoming(Object.fromEntries(names.map((n, i) => [n, rows[i] || []]))));
+    }
+
+    async completeReminder(id) {
+        try {
+            await this.apiRequest(`/api/reminders/${id}/complete`, 'POST', null, { showLoader: false });
+            this.showToast('Done', 'success');
+            this.refreshCurrent();
+        } catch (e) { console.error('Complete reminder failed:', e); }
+    }
+
+    // Tomorrow 09:00 local. reminder_date is a naive timestamp, so send wall-clock time, not UTC.
+    async snoozeReminder(id) {
+        const t = new Date(); t.setDate(t.getDate() + 1);
+        const pad = (n) => String(n).padStart(2, '0');
+        const at = `${t.getFullYear()}-${pad(t.getMonth() + 1)}-${pad(t.getDate())}T09:00:00`;
+        try {
+            await this.apiRequest(`/api/reminders/${id}/schedule`, 'POST', { reminder_date: at }, { showLoader: false });
+            this.showToast('Moved to tomorrow, 9 am', 'success');
+            this.refreshCurrent();
+        } catch (e) { console.error('Snooze reminder failed:', e); }
+    }
+
+
+    // What each person holds: linked stocks (live or manual price), property, private shares and assets.
+    familyWealth(d) {
+        const w = new Map();
+        const addTo = (id, v) => { if (isBlank(id) || !v) return; w.set(String(id), (w.get(String(id)) || 0) + v); };
+        (d.stocks || []).filter(r => r.status !== 'Sold').forEach(r => addTo(r.family_member_id, this._stockCalc(r).currentValue || 0));
+        (d.properties || []).forEach(r => addTo(r.family_member_id, toNum(r.property_value) || 0));
+        (d.shareholdings || []).forEach(r => addTo(r.family_member_id, toNum(r.current_value) || 0));
+        (d.assets || []).forEach(r => addTo(r.family_member_id, toNum(r.current_value) ?? toNum(r.purchase_price) ?? 0));
+        return w;
+    }
+
+    daysToBirthday(dob) {
+        const next = this.nextBirthday(dob);
+        return next ? daysFromToday(next) : null;
+    }
+
+    nextBirthday(dob) {
+        const b = parseDate(dob);
+        if (!b) return null;
+        const t = new Date(); t.setHours(0, 0, 0, 0);
+        const next = new Date(t.getFullYear(), b.getMonth(), b.getDate());
+        if (next < t) next.setFullYear(t.getFullYear() + 1);
+        return next;
+    }
+
+    // Curved branches from each child's parents (father_id/mother_id, or inferred from relationships) to the child.
+    // Positions use offsetLeft/Top, which ignore the entrance transforms, so lines land where cards settle.
+    drawFamilyLinks() {
+        const wrap = document.querySelector('#familyTreeSection .ftree');
+        if (!wrap) return;
+        wrap.querySelector('svg.ft-links')?.remove();
+        const members = this._familyMembers || [];
+        const ids = new Set(members.map(m => String(m.id)));
+        const rel = (m) => String(m.relationship || '').toLowerCase();
+        const having = (names) => members.filter(m => names.includes(rel(m))).map(m => String(m.id));
+        const parentsOf = (m) => {
+            const own = [m.father_id, m.mother_id].filter(v => !isBlank(v)).map(String).filter(id => ids.has(id));
+            if (own.length) return own;
+            const r = rel(m);
+            if (['self', 'brother', 'sister'].includes(r)) return having(['father', 'mother']);
+            if (['son', 'daughter'].includes(r)) return having(['self', 'spouse']);
+            if (['father'].includes(r)) return having(['grandfather', 'grandmother']);
+            return [];
+        };
+        const pos = (id) => {
+            const el = wrap.querySelector(`[data-mid="${CSS.escape(id)}"]`);
+            if (!el) return null;
+            let x = 0, y = 0, n = el;
+            while (n && n !== wrap) { x += n.offsetLeft; y += n.offsetTop; n = n.offsetParent; }
+            return { x: x + el.offsetWidth / 2, top: y, bottom: y + el.offsetHeight };
+        };
+        const paths = [];
+        members.forEach(m => {
+            const child = pos(String(m.id));
+            const parents = parentsOf(m).map(pos).filter(Boolean);
+            if (!child || !parents.length) return;
+            const px = parents.reduce((a, p) => a + p.x, 0) / parents.length;
+            const py = Math.max(...parents.map(p => p.bottom));
+            if (py >= child.top - 8) return;
+            const mid = py + (child.top - py) / 2;
+            paths.push(`M${px.toFixed(1)},${py} C${px.toFixed(1)},${mid} ${child.x.toFixed(1)},${mid} ${child.x.toFixed(1)},${child.top}`);
+        });
+        if (!paths.length) return;
+        wrap.insertAdjacentHTML('afterbegin', `<svg class="ft-links" width="${wrap.scrollWidth}" height="${wrap.scrollHeight}" aria-hidden="true">`
+            + `<defs><linearGradient id="ftLink" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#34D399"/><stop offset="1" stop-color="#22D3EE"/></linearGradient></defs>`
+            + paths.map((d, i) => `<path d="${d}" pathLength="1" style="--i:${i}"/>`).join('') + `</svg>`);
+    }
+
+
+    // One entry per company (case-insensitive name): family stake split into you/rest of family, value, holders.
+    groupCompanies(rows) {
+        const members = this._familyMembers || [];
+        const byId = new Map(members.map(m => [String(m.id), m]));
+        const isSelf = (id) => (byId.get(String(id))?.relationship || '').toLowerCase() === 'self';
+        const map = new Map();
+        (rows || []).forEach(r => {
+            const name = String(r.company_name || '—').trim();
+            const key = name.toLowerCase();
+            const c = map.get(key) || { name, types: {}, self: 0, family: 0, value: 0, shares: 0, loan: 0, certs: new Set(), holders: [] };
+            const p = toNum(r.shareholding_percent) || 0;
+            if (isSelf(r.family_member_id)) c.self += p; else c.family += p;
+            c.value += toNum(r.current_value) || 0;
+            c.shares += toNum(r.equity_shares) || 0;
+            c.loan += toNum(r.loan_amount) || 0;
+            if (r.entity_type) c.types[r.entity_type] = (c.types[r.entity_type] || 0) + 1;
+            if (r.share_holding_certificate_status) c.certs.add(r.share_holding_certificate_status);
+            const m = byId.get(String(r.family_member_id));
+            c.holders.push({ id: r.id, name: r.holder_name || m?.name || '—', pct: p, shares: toNum(r.equity_shares) || 0, hue: m ? genHue(m.relationship) : 'slate', self: isSelf(r.family_member_id) });
+            map.set(key, c);
+        });
+        return [...map.values()].map(c => ({
+            ...c,
+            type: Object.entries(c.types).sort((a, b) => b[1] - a[1])[0]?.[0] || '',
+            stake: Math.min(100, c.self + c.family),
+            holders: c.holders.sort((a, b) => b.pct - a.pct),
+        })).sort((a, b) => b.value - a.value || b.stake - a.stake);
+    }
+
+    // Shareholdings as a portfolio of company cards (default) with a Companies | Table switch.
+    renderCompanyCards(rows) {
+        const host = document.getElementById('tableChart');
+        const section = document.getElementById('tableSection');
+        if (!host || !section || this.currentTable !== 'shareholdings') return;
+        if (!this._shView) { try { this._shView = localStorage.getItem('lv-sh-view') || 'cards'; } catch (e) { this._shView = 'cards'; } }
+        const view = this._shView;
+        section.dataset.shView = view;
+        const toggle = `<div class="sh-toolbar"><div class="segmented" role="group" aria-label="Shareholdings view">`
+            + `<button type="button" data-sh-toggle="cards" aria-pressed="${view === 'cards'}">${icon('layout-grid')}Companies</button>`
+            + `<button type="button" data-sh-toggle="table" aria-pressed="${view === 'table'}">${icon('table-2')}Table</button></div></div>`;
+        const companies = view === 'cards' ? this.groupCompanies(rows) : [];
+        host.innerHTML = toggle + (companies.length ? `<div class="co-grid">${companies.map((c, i) => this.companyCard(c, i)).join('')}</div>` : '');
+        window.refreshIcons?.();
+    }
+
+    companyCard(c, i) {
+        const hues = ['blue', 'violet', 'teal', 'amber', 'rose', 'green', 'orange'];
+        let h = 0; for (const ch of c.name.toLowerCase()) h = (h * 31 + ch.charCodeAt(0)) >>> 0;
+        const hue = hues[h % hues.length];
+        const words = c.name.replace(/\b(pvt|private|ltd|limited|llp|and|&|the|of)\b\.?/gi, ' ').trim().split(/\s+/).filter(w => /[a-z0-9]/i.test(w));
+        const mono = (words.length > 1 ? words[0][0] + words[1][0] : (words[0] || c.name).slice(0, 2)).toUpperCase();
+        const R = 30, C = 2 * Math.PI * R;
+        const self = Math.min(100, c.self), fam = Math.min(100 - self, c.family);
+        const arc = (p, off, cls) => p > 0 ? `<circle class="co-arc ${cls}" r="${R}" cx="36" cy="36" stroke-dasharray="${(p / 100 * C).toFixed(2)} ${C.toFixed(2)}" stroke-dashoffset="${(-off / 100 * C).toFixed(2)}" pathLength="${C.toFixed(2)}"></circle>` : '';
+        const ring = `<svg class="co-ring" viewBox="0 0 72 72" aria-hidden="true"><g transform="rotate(-90 36 36)"><circle class="co-track" r="${R}" cx="36" cy="36"></circle>${arc(self, 0, 'self')}${arc(fam, self, 'fam')}</g></svg>`;
+        const first = (n) => String(n).split(/\s+/)[0];
+        const known = c.holders.filter(hd => hd.shares > 0);
+        const total = known.reduce((a, hd) => a + hd.shares, 0);
+        const facts = known.length ? `${total.toLocaleString('en-IN')} shares${known.length < c.holders.length ? ` · ${known.map(hd => first(hd.name)).join(', ')}` : ''}` : '';
+        const holders = c.holders.map(hd => `<button type="button" class="co-holder" data-peek="shareholdings:${esc(hd.id)}" title="${esc(hd.name)} · ${esc(String(+hd.pct.toFixed(2)))}%${hd.shares ? ` · ${hd.shares.toLocaleString('en-IN')} shares` : ''}">`
+            + `<span class="co-holder-av c-${hd.hue}${hd.self ? ' is-self' : ''}" aria-hidden="true">${esc(initials(hd.name))}</span>`
+            + `<span class="co-holder-name">${esc(first(hd.name))}</span><b>${pct(hd.pct)}</b></button>`).join('');
+        const plain = (v) => pct(v, { dec: v % 1 ? 1 : 0 }).replace(/<[^>]+>/g, '');
+        const split = [self ? `You ${plain(self)}` : '', fam ? `Family ${plain(fam)}` : ''].filter(Boolean).join(' · ');
+        const label = `${c.name}: ${plain(c.stake)} owned${split ? ` (${split})` : ''}`;
+        return `<article class="co-card c-${hue}" style="--i:${i}" aria-label="${esc(label)}">
+            <header class="co-head">
+                <span class="co-logo" aria-hidden="true">${esc(mono)}</span>
+                <button type="button" class="co-name" data-co="${esc(c.name)}" title="Show ${esc(c.name)} in the table">${esc(c.name)}</button>
+                <span class="co-tags">${c.type ? `<span class="tag c-${hue}">${esc(c.type)}</span>` : ''}<span class="tag c-slate">Unlisted</span></span>
+            </header>
+            <div class="co-body">
+                <div class="co-ring-wrap" title="${esc(split)}">${ring}<span class="co-ring-label"><b>${pct(c.stake, { dec: c.stake % 1 ? 1 : 0 })}</b><span>owned</span></span></div>
+                <div class="co-figs">
+                    <div class="co-value">${money(c.value, { compact: true })}</div>
+                    ${facts ? `<div class="co-facts">${esc(facts)}</div>` : ''}
+                    ${c.loan ? `<div class="co-loan">${icon('hand-coins')}Loan ${money(c.loan, { compact: true })}</div>` : ''}
+                    ${c.certs.size ? `<div class="co-cert">${icon('file-check')}${esc([...c.certs].join(', '))}</div>` : ''}
+                </div>
+            </div>
+            <footer class="co-holders">${holders}</footer>
+        </article>`;
+    }
+
+
+    // Profile as a personal page (hero, holdings, identity / family / addresses, documents) instead of a one-row table.
+    async renderProfiles(rows) {
+        const box = document.getElementById('tableChartContainer');
+        const section = document.getElementById('tableSection');
+        if (!box || !section || this.currentTable !== 'personal_info') return;
+        const req = this._pfReq = (this._pfReq || 0) + 1;
+        const live = () => req === this._pfReq && this.currentTable === 'personal_info';
+        section.dataset.pfView = 'on';
+        box.style.display = 'block';
+        const members = (await this.getTableData('family_members')) || [];
+        if (!live()) return;
+        this._familyMembers = members;
+        const list = [...(rows || [])].sort((a, b) => isYes(b.is_self) - isYes(a.is_self));
+        if (!list.length) {
+            box.innerHTML = this.searchTerm
+                ? '<div class="list-empty pf-none">No matches</div>'
+                : `<div class="pf-none"><span class="pf-avatar" aria-hidden="true">${icon('user-round')}</span><button type="button" class="btn btn-primary" data-pf-new>${icon('plus')}Add your profile</button></div>`;
+            window.refreshIcons?.();
+            return;
+        }
+        const people = list.map(r => ({ r, m: this.profileMember(r, members) }));
+        box.innerHTML = people.map(({ r, m }, i) => this.profileHtml(r, m, members, i)).join('');
+        window.refreshIcons?.();
+        people.forEach(({ r, m }) => { this.fillProfileHoldings(r, m, live); this.fillProfileDocs(r, live); });
+    }
+
+    // The family member a profile is: "This is me" → Self; otherwise the same name (full, or a first name only one member has).
+    profileMember(r, members) {
+        const self = members.find(m => (m.relationship || '').toLowerCase() === 'self');
+        if (isYes(r.is_self) && self) return self;
+        const n = String(r.name || '').trim().toLowerCase();
+        if (!n) return null;
+        const full = members.filter(m => String(m.name || '').trim().toLowerCase() === n);
+        if (full.length === 1) return full[0];
+        const first = n.split(/\s+/)[0];
+        const byFirst = members.filter(m => String(m.name || '').trim().toLowerCase().split(/\s+/)[0] === first);
+        return byFirst.length === 1 ? byFirst[0] : null;
+    }
+
+    profileHtml(r, m, members, i) {
+        const id = esc(r.id);
+        const isSelf = (m?.relationship || '').toLowerCase() === 'self' || isYes(r.is_self);
+        const dob = parseDate(r.date_of_birth);
+        const age = dob ? this.calculateAge(dob) : null;
+        const ageText = age != null && age >= 0 ? `${age} yrs` : '';
+        const sub = [r.designation, ageText, r.gender].filter(Boolean).map(v => esc(v)).join(' · ');
+        const bday = dob ? this.daysToBirthday(r.date_of_birth) : null;
+        const bdayText = bday === 0 ? 'Birthday today 🎉' : bday === 1 ? 'Birthday tomorrow' : bday != null ? `Birthday in ${bday} days` : '';
+        const copyBtn = (f, what) => `<button type="button" class="icon-btn pf-copy" data-pf-copy="${id}:${f}" aria-label="Copy ${what}">${icon('copy')}</button>`;
+        const contacts = [
+            r.phone ? `<span class="pf-contact"><a href="tel:${esc(String(r.phone).replace(/[^\d+]/g, ''))}">${icon('phone')}<span>${esc(r.phone)}</span></a>${copyBtn('phone', 'phone')}</span>` : '',
+            r.email ? `<span class="pf-contact"><a href="mailto:${esc(r.email)}">${icon('mail')}<span>${esc(r.email)}</span></a>${copyBtn('email', 'email')}</span>` : '',
+        ].join('');
+
+        // How complete the profile is; the first few gaps are one click from the form.
+        const FIELDS = ['name', 'date_of_birth', 'gender', 'blood_group', 'phone', 'email', 'aadhar', 'father_name', 'mother_name', 'current_address', 'permanent_address', 'designation'];
+        const missing = FIELDS.filter(f => isBlank(r[f]));
+        const done = Math.round((FIELDS.length - missing.length) / FIELDS.length * 100);
+        const R = 26, C = 2 * Math.PI * R;
+        const ring = `<svg class="pf-ring" viewBox="0 0 64 64" aria-hidden="true"><g transform="rotate(-90 32 32)"><circle class="pf-ring-track" r="${R}" cx="32" cy="32"></circle>${done ? `<circle class="pf-ring-arc" r="${R}" cx="32" cy="32" stroke-dasharray="${(done / 100 * C).toFixed(2)} ${C.toFixed(2)}"></circle>` : ''}</g></svg>`;
+        const gaps = missing.length
+            ? `<div class="pf-missing">${missing.slice(0, 3).map(f => `<button type="button" class="pf-add" data-pf-edit="${id}">${icon('plus')}${esc(this.label('personal_info', f))}</button>`).join('')}${missing.length > 3 ? `<span class="pf-more">+${missing.length - 3} more</span>` : ''}</div>`
+            : `<span class="pf-done">${icon('badge-check')}Complete</span>`;
+        const complete = `<div class="pf-complete"><div class="pf-ring-wrap" role="img" aria-label="Profile ${done}% complete">${ring}<span class="pf-ring-label">${done}%</span></div>${gaps}</div>`;
+
+        const row = (k, v, extra = '') => v ? `<div class="pf-row"><dt>${k}</dt><dd><span>${v}</span>${extra}</dd></div>` : '';
+        const identity = [
+            row('Born', dob ? `${esc(fmtDate(r.date_of_birth, { year: 'always' }))}${ageText ? ` <span class="muted">· ${ageText}</span>` : ''}` : ''),
+            row('Gender', esc(r.gender || '')),
+            row('Blood group', r.blood_group ? `<span class="pf-blood-text">${esc(r.blood_group)}</span>` : ''),
+            row('Aadhaar', r.aadhar ? `<span class="pf-mono">${masked(r.aadhar)}</span>` : '', r.aadhar ? copyBtn('aadhar', 'Aadhaar') : ''),
+        ].join('');
+
+        // Parents link to their family-tree card when we can tell who they are.
+        const relOf = (x) => (x.relationship || '').toLowerCase();
+        const parent = (name, rel) => {
+            if (isBlank(name)) return '';
+            const pm = (isSelf ? members.find(x => relOf(x) === rel) : null)
+                || members.find(x => String(x.name || '').trim().toLowerCase() === String(name).trim().toLowerCase());
+            return pm ? `<button type="button" class="link-btn" data-member="${esc(pm.id)}">${esc(name)}</button>` : esc(name);
+        };
+        const ORDER = ['spouse', 'father', 'mother', 'son', 'daughter', 'brother', 'sister', 'grandfather', 'grandmother'];
+        const rank = (x) => { const k = ORDER.indexOf(relOf(x)); return k < 0 ? 99 : k; };
+        const fam = isSelf ? members.filter(x => relOf(x) !== 'self').sort((a, b) => rank(a) - rank(b)) : [];
+        const famStrip = fam.length
+            ? `<div class="pf-fam">${fam.slice(0, 8).map(x => `<button type="button" class="pf-fam-one${x.is_alive === false || x.is_alive === 'No' ? ' is-gone' : ''}" data-member="${esc(x.id)}"><span class="pf-fam-av c-${genHue(x.relationship)}" aria-hidden="true">${esc(initials(x.name))}</span><span class="pf-fam-name">${esc(String(x.name || '').split(/\s+/)[0])}</span><span class="pf-fam-rel">${esc(x.relationship || '')}</span></button>`).join('')}${fam.length > 8 ? `<button type="button" class="pf-fam-one pf-fam-more" data-go="family-tree"><span class="pf-fam-av" aria-hidden="true">+${fam.length - 8}</span><span class="pf-fam-name">More</span></button>` : ''}</div>`
+            : '';
+        const family = row('Father', parent(r.father_name, 'father')) + row('Mother', parent(r.mother_name, 'mother'));
+
+        const norm = (s) => String(s || '').toLowerCase().replace(/[\s,.]+/g, ' ').trim();
+        const mapBtn = (a) => `<a class="icon-btn" href="https://www.google.com/maps/search/?api=1&amp;query=${encodeURIComponent(a)}" target="_blank" rel="noopener noreferrer" aria-label="Open in Maps">${icon('map')}</a>`;
+        const addr = (label, a, f) => isBlank(a) ? '' : `<div class="pf-addr"><div class="pf-addr-head"><span class="pf-addr-label">${label}</span><span class="pf-addr-actions">${mapBtn(a)}${copyBtn(f, `${label.toLowerCase()} address`)}</span></div><p>${esc(a)}</p></div>`;
+        const same = !isBlank(r.current_address) && norm(r.current_address) === norm(r.permanent_address);
+        const addresses = addr('Current', r.current_address, 'current_address')
+            + (same ? '<div class="pf-addr"><div class="pf-addr-head"><span class="pf-addr-label">Permanent</span></div><p class="muted">Same as current</p></div>' : addr('Permanent', r.permanent_address, 'permanent_address'));
+
+        const card = (title, ico, body, extra = '') => body ? `<section class="pf-card"><header class="pf-card-head"><h3>${icon(ico)}${title}</h3>${extra}</header>${body}</section>` : '';
+        const grid = [
+            card('Identity', 'fingerprint', identity ? `<dl class="pf-rows">${identity}</dl>` : ''),
+            card('Family', 'users-round', (family ? `<dl class="pf-rows">${family}</dl>` : '') + famStrip, `<button type="button" class="pf-card-link" data-go="family-tree">Tree${icon('arrow-right')}</button>`),
+            card('Addresses', 'map-pin', addresses),
+        ].join('');
+
+        const who = isSelf ? `<span class="pf-badge is-you">${icon('sparkles')}You</span>` : m?.relationship ? `<span class="pf-badge">${esc(m.relationship)}</span>` : '';
+        return `<article class="pf" style="--i:${i}" aria-label="${esc(r.name || 'Profile')}">
+            <section class="pf-hero">
+                <div class="pf-hero-main">
+                    <span class="pf-avatar" aria-hidden="true">${esc(initials(r.name))}</span>
+                    <div class="pf-id">
+                        <h2 class="pf-name"><button type="button" data-peek="personal_info:${id}" title="Open details">${esc(r.name || '—')}</button></h2>
+                        ${sub ? `<p class="pf-sub">${sub}</p>` : ''}
+                        <div class="pf-badges">${who}${r.blood_group ? `<span class="pf-badge is-blood">${icon('droplet')}${esc(r.blood_group)}</span>` : ''}${bdayText ? `<span class="pf-badge is-bday${bday <= 30 ? ' is-soon' : ''}">${icon('cake')}${esc(bdayText)}</span>` : ''}</div>
+                        ${contacts ? `<div class="pf-contacts">${contacts}</div>` : ''}
                     </div>
-                `);
-        } catch (error) {
-            console.error('Error viewing all files:', error);
-            this.showToast('Failed to load files', 'error');
+                    <div class="pf-side">
+                        <button type="button" class="btn btn-ghost btn-sm" data-pf-edit="${id}">${icon('pencil')}Edit</button>
+                        ${complete}
+                    </div>
+                </div>
+            </section>
+            <section class="pf-holdings" data-pf-holdings="${id}" aria-busy="true"><div class="pf-skel"></div></section>
+            ${grid ? `<div class="pf-grid">${grid}</div>` : ''}
+            <section class="pf-card pf-docs" data-pf-docs="${id}">
+                <header class="pf-card-head"><h3>${icon('folder-lock')}Documents<span class="pf-count"></span></h3><button type="button" class="btn btn-ghost btn-sm" data-pf-upload="${id}">${icon('upload')}Upload</button></header>
+                <div class="pf-docs-list"><div class="pf-skel is-short"></div></div>
+            </section>
+        </article>`;
+    }
+
+    // What this person holds (rows linked by member id, else by name), with live prices for their stocks (≤4s).
+    async fillProfileHoldings(r, m, live) {
+        const host = () => document.querySelector(`[data-pf-holdings="${CSS.escape(String(r.id))}"]`);
+        if (!m) { host()?.remove(); return; }
+        const linked = await this.fetchLinkedMemberData(m.id, m.name, { showLoader: false });
+        if (!live()) return;
+        const held = linked.stocks.filter(s => s.status !== 'Sold');
+        const quotes = held.length ? await Promise.race([this.fetchStockQuotes(held), new Promise(res => setTimeout(() => res(this.stockQuotes || {}), 4000))]) : {};
+        const el = host();
+        if (!live() || !el) return;
+        const parts = [
+            ['Stocks', 'stocks', held, s => this._stockCalc(s, quotes).currentValue || 0, 's1', ['stock', 'stocks']],
+            ['Unlisted', 'shareholdings', linked.shareholdings, s => toNum(s.current_value) || 0, 's2', ['company', 'companies']],
+            ['Property', 'properties', linked.properties, p => toNum(p.property_value) || 0, 's3', ['property', 'properties']],
+            ['Assets', 'assets', linked.assets, a => toNum(a.current_value) ?? toNum(a.purchase_price) ?? 0, 's4', ['asset', 'assets']],
+        ].map(([label, t, rows, val, cls, noun]) => ({ label, t, cls, n: rows.length, v: rows.reduce((a, x) => a + val(x), 0), noun: noun[rows.length === 1 ? 0 : 1] }));
+        const owed = linked.loans.filter(l => ['Active', 'Overdue'].includes(l.loan_status)).reduce((a, l) => a + this.loanOutstanding(l), 0);
+        const other = [
+            ['Insurance', 'policies', linked.policies.length, 'shield-check', ['policy', 'policies']],
+            ['Banks', 'banking_details', linked.banking.length, 'landmark', ['account', 'accounts']],
+            ['Cards', 'cards', linked.cards.length, 'credit-card', ['card', 'cards']],
+            ['Loans', 'loans', linked.loans.length, 'hand-coins', ['loan', 'loans']],
+        ].filter(o => o[2]);
+        const total = parts.reduce((a, p) => a + p.v, 0);
+        const shown = parts.filter(p => p.n);
+        if (!shown.length && !other.length) { el.remove(); return; }
+        const who = esc(m.name);
+        const split = parts.filter(p => p.v > 0);
+        const share = (v) => Math.round(v / total * 100);
+        el.removeAttribute('aria-busy');
+        el.innerHTML = `<div class="pf-hold-total">
+                <span class="pf-label">Holdings</span>
+                <span class="pf-big" data-pf-total>${money(0, { compact: true })}</span>
+                ${split.length ? `<div class="pf-split" role="img" aria-label="${esc(split.map(p => `${p.label} ${share(p.v)}%`).join(', '))}">${split.map(p => `<span class="${p.cls}" style="flex-grow:${p.v}"></span>`).join('')}</div>` : ''}
+            </div>
+            <div class="pf-tiles">${shown.map((p, k) => `<button type="button" class="pf-tile" style="--k:${k}" data-pf-go="${p.t}" data-pf-who="${who}"><span class="pf-tile-top"><span class="pf-dot ${p.cls}" aria-hidden="true"></span>${p.label}</span><b>${money(p.v, { compact: true })}</b><small>${p.n} ${p.noun}</small></button>`).join('')}${other.map(([label, t, n, ico, noun], k) => `<button type="button" class="pf-tile" style="--k:${k + shown.length}" data-pf-go="${t}" data-pf-who="${who}"><span class="pf-tile-top">${icon(ico)}${label}</span><b>${n}</b><small>${n === 1 ? noun[0] : noun[1]}${t === 'loans' && owed ? ` · ${esc(moneyText(owed, { compact: true }))} left` : ''}</small></button>`).join('')}</div>`;
+        const big = el.querySelector('[data-pf-total]');
+        if (big) this.countUp(big, () => total, (v) => money(v, { compact: true }));
+        window.refreshIcons?.();
+    }
+
+    async fillProfileDocs(r, live) {
+        const el = document.querySelector(`[data-pf-docs="${CSS.escape(String(r.id))}"]`);
+        if (!el) return;
+        let files = null;
+        try {
+            const res = await this.apiRequest(`/files/record/personal_info/${encodeURIComponent(r.id)}`, 'GET', null, { showLoader: false });
+            files = res.files || res.data || [];
+        } catch (e) { files = null; }
+        if (!live() || !el.isConnected) return;
+        const list = el.querySelector('.pf-docs-list');
+        const count = el.querySelector('.pf-count');
+        if (count) count.textContent = files?.length ? String(files.length) : '';
+        if (!files) { list.innerHTML = '<div class="list-empty">Couldn\'t load documents</div>'; return; }
+        if (!files.length) {
+            list.innerHTML = `<button type="button" class="pf-drop" data-pf-upload="${esc(r.id)}">${icon('upload')}Upload documents</button>`;
+            window.refreshIcons?.();
+            return;
+        }
+        const kind = (f, name) => {
+            const t = String(f.mime_type || f.file_type || f.type || '').toLowerCase();
+            const n = name.toLowerCase();
+            if (t.startsWith('image/') || /\.(png|jpe?g|gif|webp|heic)$/.test(n)) return ['image', 'Image', 'k-img'];
+            if (t.includes('pdf') || n.endsWith('.pdf')) return ['file-text', 'PDF', 'k-pdf'];
+            if (/sheet|excel|csv/.test(t) || /\.(xlsx?|csv)$/.test(n)) return ['file-spreadsheet', 'Sheet', 'k-sheet'];
+            if (/word|officedocument\.wordprocessing/.test(t) || /\.docx?$/.test(n)) return ['file-text', 'Doc', 'k-doc'];
+            return ['file', (n.includes('.') ? n.split('.').pop() : 'file').toUpperCase().slice(0, 4), 'k-file'];
+        };
+        list.innerHTML = `<div class="pf-doc-grid">${files.map((f, k) => {
+            const name = String(f.file_name || f.original_name || f.name || 'File');
+            const [ico, type, cls] = kind(f, name);
+            const size = f.file_size || f.size;
+            return `<button type="button" class="pf-doc" style="--k:${k}" data-pf-file="${esc(r.id)}:${esc(f.id)}" title="Download ${esc(name)}"><span class="pf-doc-ico ${cls}" aria-hidden="true">${icon(ico)}</span><span class="pf-doc-name">${esc(name)}</span><span class="pf-doc-meta">${esc(type)}${size ? ` · ${esc(this.formatFileSize(size))}` : ''}</span></button>`;
+        }).join('')}</div>`;
+        window.refreshIcons?.();
+    }
+
+    onProfileClick(el) {
+        const d = el.dataset;
+        if (d.pfEdit) return this.showRecordForm(d.pfEdit);
+        if ('pfNew' in d) return this.showRecordForm();
+        if (d.pfUpload) return this.uploadFileToRecord('personal_info', d.pfUpload);
+        if (d.pfGo) return this.showSectionWithMemberFilter(d.pfGo, d.pfWho);
+        if (d.pfFile) { const [rid, fid] = d.pfFile.split(':'); return this.downloadFileFromTable('personal_info', rid, fid); }
+        if (d.pfCopy) {
+            const [rid, f] = d.pfCopy.split(':');
+            const v = (this._originalTableData || []).find(x => String(x.id) === rid)?.[f];
+            if (isBlank(v) || !navigator.clipboard) return;
+            navigator.clipboard.writeText(String(v)).then(() => this.showToast('Copied', 'success'), () => this.showToast('Couldn\'t copy', 'error'));
+        }
+    }
+
+    // Quotes for these rows' symbols. No shared state, so callers can't overwrite each other's quotes.
+    async fetchStockQuotes(data) {
+        const symbols = [...new Set((data || []).map(r => (r.stock_name || '').trim().toUpperCase()).filter(Boolean))];
+        if (!symbols.length) return {};
+        try {
+            const res = await this.apiRequest(`/api/stock-quotes?symbols=${encodeURIComponent(symbols.join(','))}`, 'GET', null, { showLoader: false });
+            return (res && res.quotes) || {};
+        } catch (e) {
+            console.warn('Stock quotes fetch failed:', e);
+            return {};
         }
     }
 
 }   // ✅ end of class DataManager
 
 // Initialize the application
-console.log('🚀 Starting Premium Personal Dashboard...');
+log('🚀 Starting Premium Personal Dashboard...');
 const app = new DataManager();
 
 // Make app globally available for onclick handlers
@@ -4757,6 +5646,7 @@ document.addEventListener('DOMContentLoaded', function () {
 });
 
 function initializeLogin() {
+    setupLoginHandlers();
     const savedAuth = localStorage.getItem('dashboardAuthState');
 
     if (savedAuth) {
@@ -4791,12 +5681,6 @@ async function verifyTokenAndShowDashboard() {
 
         if (response.ok) {
             showDashboard();
-            if (window.app) {
-                window.app.showSection('dashboard');
-                window.app.updateDashboardStats();
-                window.app.updateWelcomeStats();
-                window.app.loadUpcomingReminders();
-            }
         } else {
             dashboardAuth.isLoggedIn = false;
             dashboardAuth.currentUser = null;
@@ -4814,11 +5698,12 @@ async function verifyTokenAndShowDashboard() {
 
 function setupLoginHandlers() {
     const loginForm = document.getElementById('loginForm');
-    if (loginForm) {
+    if (loginForm && !loginForm.dataset.bound) {
         loginForm.addEventListener('submit', function (e) {
             e.preventDefault();
             handleLogin(e);
         });
+        loginForm.dataset.bound = 'true';
     }
     const totpForm = document.getElementById('totpForm');
     if (totpForm && !totpForm.dataset.bound) {
@@ -4830,6 +5715,15 @@ function setupLoginHandlers() {
         totpBack.addEventListener('click', totpBackToLogin);
         totpBack.dataset.bound = 'true';
     }
+    // Submit as soon as the 6th digit lands (paste and autofill included).
+    const totpInput = document.getElementById('totpCode');
+    if (totpInput && !totpInput.dataset.bound) {
+        totpInput.addEventListener('input', () => {
+            totpInput.value = totpInput.value.replace(/\D/g, '').slice(0, 6);
+            if (totpInput.value.length === 6) totpForm?.requestSubmit();
+        });
+        totpInput.dataset.bound = 'true';
+    }
 }
 
 // ─── Authenticator (TOTP) second-factor at login ────────────────
@@ -4839,7 +5733,7 @@ function showTotpStep() {
     const totpInput = document.getElementById('totpCode');
     const totpMsg = document.getElementById('totpMessage');
     if (loginForm) loginForm.style.display = 'none';
-    if (totpForm) totpForm.style.display = 'block';
+    if (totpForm) totpForm.style.display = '';
     if (totpMsg) { totpMsg.className = 'login-message'; totpMsg.textContent = ''; }
     if (totpInput) { totpInput.value = ''; totpInput.focus(); }
 }
@@ -4851,7 +5745,7 @@ async function handleTotpVerify(e) {
     const code = input ? input.value.trim() : '';
     msg.className = 'login-message';
     msg.textContent = '';
-    if (!code) { msg.className = 'login-message error'; msg.textContent = 'Enter the 6-digit code.'; if (input) input.focus(); return; }
+    if (!code) { if (input) input.focus(); return; }
     if (!window._twoFAToken) { totpBackToLogin(); return; }
     try {
         const apiBaseUrl = typeof window.API_BASE_URL !== 'undefined' ? window.API_BASE_URL : 'http://localhost:3000';
@@ -4868,12 +5762,11 @@ async function handleTotpVerify(e) {
             window.dashboardAuth = dashboardAuth;
             localStorage.setItem('dashboardAuthState', JSON.stringify(dashboardAuth));
             window._twoFAToken = null;
-            msg.className = 'login-message success';
-            msg.textContent = 'Login successful! Loading your dashboard...';
-            setTimeout(() => showDashboard(), 1000);
+            showDashboard();
         } else {
             msg.className = 'login-message error';
-            msg.textContent = data.detail || data.error || 'Invalid code';
+            msg.textContent = data.detail || data.error || 'Wrong code';
+            if (input) input.setAttribute('aria-invalid', 'true');
             if (res.status === 401 && String(data.detail || '').toLowerCase().includes('session')) {
                 setTimeout(totpBackToLogin, 1500);
             } else if (input) { input.value = ''; input.focus(); }
@@ -4891,7 +5784,7 @@ function totpBackToLogin() {
     const totpForm = document.getElementById('totpForm');
     const totpInput = document.getElementById('totpCode');
     if (totpForm) totpForm.style.display = 'none';
-    if (loginForm) loginForm.style.display = 'block';
+    if (loginForm) loginForm.style.display = '';
     if (totpInput) totpInput.value = '';
 }
 
@@ -4922,15 +5815,19 @@ function setup2FAControls() {
 
 function close2FAModal() {
     const overlay = document.getElementById('twoFAModalOverlay');
-    if (overlay) overlay.style.display = 'none';
+    if (!overlay) return;
+    overlay.style.display = 'none';
+    window.app?.popLayer(overlay);
 }
 
 async function open2FAModal() {
     const overlay = document.getElementById('twoFAModalOverlay');
     const body = document.getElementById('twoFABody');
     if (!overlay || !body) return;
+    window.app?.pushLayer(overlay);
     overlay.style.display = 'flex';
-    body.innerHTML = '<p>Loading…</p>';
+    document.getElementById('twoFAClose')?.focus();
+    body.innerHTML = '<p class="list-empty"><span class="skeleton-bar w-200"></span></p>';
     try {
         const api = window.API_BASE_URL || '';
         const res = await fetch(`${api}/auth/2fa/status`, { headers: _authHeaders() });
@@ -4943,23 +5840,25 @@ async function open2FAModal() {
 }
 
 async function render2FASetupView(body) {
-    body.innerHTML = '<p>Preparing setup…</p>';
+    body.innerHTML = '<p class="list-empty"><span class="skeleton-bar w-200"></span></p>';
     const api = window.API_BASE_URL || '';
     try {
         const res = await fetch(`${api}/auth/2fa/setup`, { method: 'POST', headers: _authHeaders() });
         const data = await res.json();
         if (!res.ok) throw new Error(data.detail || 'Setup failed');
         body.innerHTML = `
-            <p>Scan this with Google Authenticator (or any TOTP app), then enter the 6-digit code to turn on 2FA.</p>
-            <div class="twofa-qr"><img src="${data.qrSvg}" alt="2FA QR code"></div>
-            <p class="twofa-secret">Can't scan? Enter this key manually:<br><code>${data.secret}</code></p>
-            <div class="input-group">
-                <label for="twoFAEnableCode">6-digit code</label>
-                <input type="text" id="twoFAEnableCode" inputmode="numeric" maxlength="6" placeholder="123456" autocomplete="one-time-code">
+            <div class="twofa-qr"><img src="${data.qrSvg}" alt="QR code for your authenticator app"></div>
+            <div class="twofa-key"><code id="twoFAKey">${esc(data.secret)}</code>
+                <button type="button" class="icon-btn icon-btn-sm" id="twoFACopy" aria-label="Copy key">${icon('copy')}</button></div>
+            <div class="twofa-row">
+                <label class="sr-only" for="twoFAEnableCode">Code</label>
+                <input type="text" id="twoFAEnableCode" class="input" inputmode="numeric" maxlength="6" placeholder="6-digit code" autocomplete="one-time-code" aria-describedby="twoFAMsg">
+                <button type="button" class="btn btn-primary" id="twoFAEnableBtn">Turn on</button>
             </div>
-            <button class="btn btn-primary" id="twoFAEnableBtn">Enable 2FA</button>
-            <div id="twoFAMsg" class="login-message"></div>
+            <div id="twoFAMsg" class="login-message" role="alert"></div>
         `;
+        window.refreshIcons?.();
+        document.getElementById('twoFACopy').addEventListener('click', () => navigator.clipboard?.writeText(data.secret).then(() => window.app?.showToast('Copied', 'success')));
         document.getElementById('twoFAEnableBtn').addEventListener('click', confirm2FAEnable);
         const codeInput = document.getElementById('twoFAEnableCode');
         if (codeInput) codeInput.focus();
@@ -4972,15 +5871,14 @@ async function confirm2FAEnable() {
     const input = document.getElementById('twoFAEnableCode');
     const msg = document.getElementById('twoFAMsg');
     const code = input ? input.value.trim() : '';
-    if (!code) { msg.className = 'login-message error'; msg.textContent = 'Enter the code from your app.'; return; }
+    if (!code) { input?.focus(); return; }
     const api = window.API_BASE_URL || '';
     try {
         const res = await fetch(`${api}/auth/2fa/enable`, { method: 'POST', headers: _authHeaders(), body: JSON.stringify({ code }) });
         const data = await res.json();
         if (res.ok && data.success) {
-            msg.className = 'login-message success';
-            msg.textContent = "2FA enabled — you'll enter a code on your next login.";
-            setTimeout(() => render2FAEnabledView(document.getElementById('twoFABody')), 1300);
+            window.app?.showToast('Two-factor is on', 'success');
+            render2FAEnabledView(document.getElementById('twoFABody'));
         } else {
             msg.className = 'login-message error';
             msg.textContent = data.detail || 'Invalid code';
@@ -4993,14 +5891,13 @@ async function confirm2FAEnable() {
 
 function render2FAEnabledView(body) {
     body.innerHTML = `
-        <div class="login-message success">✓ Two-factor authentication is ON. You'll be asked for a code from your app each login.</div>
-        <p style="margin-top:16px;">To turn it off, enter a current code from your authenticator:</p>
-        <div class="input-group">
-            <label for="twoFADisableCode">6-digit code</label>
-            <input type="text" id="twoFADisableCode" inputmode="numeric" maxlength="6" placeholder="123456" autocomplete="one-time-code">
+        <div class="twofa-status"><span class="status-dot pos"></span>On</div>
+        <div class="twofa-row">
+            <label class="sr-only" for="twoFADisableCode">Code</label>
+            <input type="text" id="twoFADisableCode" class="input" inputmode="numeric" maxlength="6" placeholder="Code to turn off" autocomplete="one-time-code" aria-describedby="twoFAMsg">
+            <button type="button" class="btn btn-secondary" id="twoFADisableBtn">Turn off</button>
         </div>
-        <button class="btn btn-secondary" id="twoFADisableBtn">Disable 2FA</button>
-        <div id="twoFAMsg" class="login-message"></div>
+        <div id="twoFAMsg" class="login-message" role="alert"></div>
     `;
     document.getElementById('twoFADisableBtn').addEventListener('click', confirm2FADisable);
 }
@@ -5009,14 +5906,14 @@ async function confirm2FADisable() {
     const input = document.getElementById('twoFADisableCode');
     const msg = document.getElementById('twoFAMsg');
     const code = input ? input.value.trim() : '';
-    if (!code) { msg.className = 'login-message error'; msg.textContent = 'Enter a code to confirm.'; return; }
+    if (!code) { input?.focus(); return; }
     const api = window.API_BASE_URL || '';
     try {
         const res = await fetch(`${api}/auth/2fa/disable`, { method: 'POST', headers: _authHeaders(), body: JSON.stringify({ code }) });
         const data = await res.json();
         if (res.ok && data.success) {
-            msg.className = 'login-message success'; msg.textContent = '2FA disabled.';
-            setTimeout(close2FAModal, 1000);
+            window.app?.showToast('Two-factor is off', 'success');
+            close2FAModal();
         } else {
             msg.className = 'login-message error'; msg.textContent = data.detail || 'Invalid code';
             if (input) { input.value = ''; input.focus(); }
@@ -5066,16 +5963,10 @@ async function handleLogin(e) {
             dashboardAuth.token = data.token;
 
             localStorage.setItem('dashboardAuthState', JSON.stringify(dashboardAuth));
-
-            messageEl.className = 'login-message success';
-            messageEl.textContent = 'Login successful! Loading your dashboard...';
-
-            setTimeout(() => {
-                showDashboard();
-            }, 1200);
+            showDashboard();
         } else {
             messageEl.className = 'login-message error';
-            messageEl.textContent = data.error || 'Invalid username or password';
+            messageEl.textContent = data.detail || data.error || 'Wrong username or password';
             document.getElementById('loginPassword').value = '';
 
             setTimeout(() => {
@@ -5104,7 +5995,7 @@ function showLoginScreen() {
     const _lf = document.getElementById('loginForm');
     const _tf = document.getElementById('totpForm');
     if (_tf) _tf.style.display = 'none';
-    if (_lf) _lf.style.display = 'block';
+    if (_lf) _lf.style.display = '';
 }
 
 function showDashboard() {
@@ -5116,10 +6007,19 @@ function showDashboard() {
     if (mainApp) mainApp.style.display = 'block';
     if (logoutContainer) logoutContainer.style.display = 'block';
 
+    const user = dashboardAuth?.currentUser || {};
     const userNameEl = document.getElementById('userName');
-    if (userNameEl && dashboardAuth?.currentUser?.username) {
-        userNameEl.textContent = dashboardAuth.currentUser.username;
-    }
+    if (userNameEl && user.username) userNameEl.textContent = user.fullName || user.full_name || user.username;
+    const initialEl = document.getElementById('userInitial');
+    if (initialEl) initialEl.textContent = initials(user.fullName || user.full_name || user.username || '?');
+
+    const shell = document.getElementById('appContainer');
+    shell?.classList.add('is-entering');
+    setTimeout(() => shell?.classList.remove('is-entering'), 1800);
+
+    // Load the screen the URL points at (Home by default) and the reminders bell.
+    window.app?.route();
+    window.app?.refreshDueBadge();
 
     if (window.location.search) {
         const cleanUrl = window.location.href.split('?')[0];

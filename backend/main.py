@@ -10,6 +10,7 @@ from datetime import datetime, timezone
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 
 # Add backend dir to path so imports work
@@ -109,6 +110,10 @@ app.add_middleware(
     allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
     allow_headers=["Authorization", "Content-Type"],
 )
+
+
+# Long lists (the cashflow runs to thousands of rows) shrink about tenfold.
+app.add_middleware(GZipMiddleware, minimum_size=1024)
 
 
 # ─── Security headers middleware ──────────────────────────────────

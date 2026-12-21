@@ -25,4 +25,4 @@ JWT_EXPIRES_HOURS = 24
 PORT = int(os.getenv("PORT", 3000))
 
 # Authenticator-app (TOTP) 2FA — label shown in Google Authenticator.
-TOTP_ISSUER = os.getenv("TOTP_ISSUER", "LifeVault")
+TOTP_ISSUER = os.getenv("TOTP_ISSUER", "LifeBook")

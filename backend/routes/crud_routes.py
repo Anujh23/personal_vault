@@ -58,10 +58,6 @@ TABLE_CONFIG = {
         "columns": ["family_member_id", "entry_date", "narration", "amount", "transaction_type", "category", "notes"],
         "required": ["entry_date", "narration", "amount", "transaction_type"],
     },
-    "business_info": {
-        "columns": ["family_member_id", "business_name", "business_type", "registration_number", "gst_number", "pan_number", "owner_name", "business_address", "contact_number", "email", "website", "established_date", "industry", "annual_revenue", "employee_count", "bank_account", "ifsc_code", "license_numbers", "tax_registration_details", "business_description"],
-        "required": ["business_name"],
-    },
     "cards": {
         "columns": ["family_member_id", "card_type", "card_network", "bank_name", "card_holder_name", "card_number", "expiry_date", "cvv", "status", "daily_limit", "bill_generation_date", "payment_due_date", "notes"],
         "required": ["family_member_id", "card_type", "bank_name", "card_holder_name", "card_number", "expiry_date"],
@@ -146,6 +142,15 @@ def _rows_to_list(rows) -> list[dict]:
     return [_row_to_dict(r) for r in rows]
 
 
+async def _is_statement_line(table: str, record_id: int) -> bool:
+    """Imported from a bank or card statement (scripts/import_cashflow.py): only its category may change."""
+    if table != "income_sheet":
+        return False
+    return bool(await query_one(
+        r"SELECT 1 FROM income_sheet WHERE id = $1 AND notes ~ '(^|\n)Ref: cf-[0-9a-f]{12}'", record_id
+    ))
+
+
 # ─── Dashboard Stats ───────────────────────────────────────────────
 @router.get("/dashboard/stats")
 async def dashboard_stats(user: dict = Depends(get_current_user)):
@@ -158,7 +163,7 @@ async def dashboard_stats(user: dict = Depends(get_current_user)):
     # File counts — single query across all entity tables
     entity_tables = [
         "personal_info", "family_members", "shareholdings", "properties",
-        "assets", "banking_details", "stocks", "policies", "business_info",
+        "assets", "banking_details", "stocks", "policies",
         "loans", "income_sheet", "reminders",
     ]
     file_parts = [
@@ -357,7 +362,8 @@ async def list_records(
             sql += f" WHERE ({' OR '.join(conditions)})"
             idx += 1
 
-    sql += " ORDER BY created_at DESC"
+    # id breaks ties: rows from one import share created_at, and pages would otherwise repeat or miss some.
+    sql += " ORDER BY created_at DESC, id DESC"
 
     offset = (page - 1) * limit
     sql += f" LIMIT ${idx} OFFSET ${idx + 1}"
@@ -454,6 +460,9 @@ async def update_record(table: str, record_id: int, request: Request, user: dict
     data = await request.json()
     config = TABLE_CONFIG[table]
 
+    if set(data) - {"category"} and await _is_statement_line(table, record_id):
+        raise HTTPException(status_code=403, detail="Statement entries can't be changed, only their category")
+
     await ensure_column_types()
 
     set_clauses = []
@@ -494,6 +503,9 @@ async def update_record(table: str, record_id: int, request: Request, user: dict
 async def delete_record(table: str, record_id: int, request: Request, user: dict = Depends(get_current_user)):
     if not _is_valid_table(table):
         raise HTTPException(status_code=400, detail="Invalid table name")
+
+    if await _is_statement_line(table, record_id):
+        raise HTTPException(status_code=403, detail="Statement entries can't be deleted")
 
     row = await query_one(
         f"DELETE FROM {table} WHERE id = $1 RETURNING id", record_id

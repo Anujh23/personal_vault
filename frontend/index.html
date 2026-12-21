@@ -3,838 +3,397 @@
 
 <head>
     <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Personal Dashboard - Online</title>
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+    <meta name="color-scheme" content="light dark">
+    <title>LifeBook</title>
     <link rel="icon" type="image/svg+xml"
-        href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%230ea5e9' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z'/%3E%3Cpath d='m9 12 2 2 4-4'/%3E%3C/svg%3E">
-    <link rel="stylesheet" href="/src/style.css">
-    <link rel="stylesheet" href="/css/reminders.css">
-    <link rel="preconnect" href="https://fonts.googleapis.com">
-    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700;800;900&display=swap"
-        rel="stylesheet">
-    <script src="https://unpkg.com/lucide@latest"></script>
+        href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 40 40'%3E%3Cdefs%3E%3ClinearGradient id='g' x1='0' y1='0' x2='1' y2='1'%3E%3Cstop offset='0' stop-color='%236EE7B7'/%3E%3Cstop offset='1' stop-color='%230E9F80'/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect width='40' height='40' rx='11' fill='url%28%23g%29'/%3E%3Cpath d='M8.5 13.5c4.2-1.6 7.6-1 11.5 1.6v15c-3.9-2.6-7.3-3.2-11.5-1.6zM31.5 13.5c-4.2-1.6-7.6-1-11.5 1.6v15c3.9-2.6 7.3-3.2 11.5-1.6z' fill='%23fff'/%3E%3Cpath d='M20 12.2c0-3 2-5.2 5.2-5.2 0 3-2.1 5.2-5.2 5.2z' fill='%23fff'/%3E%3C/svg%3E">
     <script>
-        // API Configuration - auto-detect from current URL
+        // Theme: bright (light) by default; the account menu can switch to Dark or follow System.
+        // Stored in localStorage 'lv-theme' (new key = everyone starts bright once). Runs before first paint.
+        (() => {
+            const root = document.documentElement;
+            const mq = matchMedia('(prefers-color-scheme: dark)');
+            const saved = () => { try { return localStorage.getItem('lv-theme'); } catch (e) { return null; } };
+            const apply = () => {
+                const s = saved();
+                const pref = (s === 'light' || s === 'dark' || s === 'system') ? s : 'light';
+                root.dataset.themePref = pref;
+                root.dataset.colorScheme = pref === 'system' ? (mq.matches ? 'dark' : 'light') : pref;
+            };
+            window.applyTheme = apply;
+            window.setTheme = (mode) => {
+                try { localStorage.setItem('lv-theme', mode); } catch (e) { }
+                apply();
+            };
+            mq.addEventListener('change', apply);
+            apply();
+        })();
         window.API_BASE_URL = window.location.origin;
-
-        console.log('🔧 API_BASE_URL:', window.API_BASE_URL);
-        console.log('🔧 Hostname:', window.location.hostname);
-        console.log('🔧 Origin:', window.location.origin);
-
-        // Python Analytics Service URL
         window.PYTHON_API_URL = window.location.hostname === 'localhost'
             ? 'http://localhost:8000'
             : 'https://personal-dashboard-analytics.onrender.com';
-
-        // Loading safeguard
-        setTimeout(function () {
-            const loadingScreen = document.getElementById('loadingScreen');
-            const appContainer = document.getElementById('appContainer');
-            if (loadingScreen && loadingScreen.style.display !== 'none') {
-                console.warn('⚠️ Dashboard taking too long to load, forcing display');
-                if (loadingScreen) loadingScreen.style.display = 'none';
-                if (appContainer) appContainer.style.display = 'flex';
-                document.body.style.visibility = 'visible';
-            }
-        }, 5000);
-
-        window.onerror = function (msg, url, lineNo, columnNo, error) {
-            console.error('JavaScript Error:', msg, 'at', url, ':', lineNo);
-            return false;
-        };
     </script>
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&display=swap" rel="stylesheet">
+    <link rel="stylesheet" href="/src/style.css?v=29">
+    <script src="https://unpkg.com/lucide@1.66.0/dist/umd/lucide.min.js"></script>
 </head>
 
 <body>
 
-    <!-- LOGIN AUTHENTICATION SCREEN -->
-    <div id="loginScreen" class="login-screen" style="display: flex;">
-        <div class="login-container">
-            <div class="login-header">
-                <div class="login-logo">
-                    <i data-lucide="shield-check" width="32" height="32"></i>
-                </div>
-                <h2>LifeVault</h2>
-                <p>Securely manage your personal information</p>
-            </div>
+    <!-- Login -->
+    <main id="loginScreen" class="login" style="display: flex;">
+        <div class="login-col">
+            <h1 class="wordmark wordmark-lg"><span class="logo-mark" aria-hidden="true"><svg viewBox="0 0 40 40" aria-hidden="true"><path d="M8.5 13.5c4.2-1.6 7.6-1 11.5 1.6v15c-3.9-2.6-7.3-3.2-11.5-1.6zM31.5 13.5c-4.2-1.6-7.6-1-11.5 1.6v15c3.9-2.6 7.3-3.2 11.5-1.6z" fill="#fff"/><path d="M20 12.2c0-3 2-5.2 5.2-5.2 0 3-2.1 5.2-5.2 5.2z" fill="#fff"/></svg></span>LifeBook</h1>
             <form id="loginForm" class="login-form">
-                <div class="input-group">
-                    <label for="loginUsername">Username</label>
-                    <input type="text" id="loginUsername" required placeholder="Enter your username"
-                        autocomplete="username">
-                </div>
-                <div class="input-group">
-                    <label for="loginPassword">Password</label>
-                    <input type="password" id="loginPassword" required placeholder="Enter your password"
-                        autocomplete="current-password">
-                </div>
-                <button type="submit" class="login-btn">
-                    <span class="btn-text">Login</span>
+                <label class="sr-only" for="loginUsername">Username</label>
+                <input type="text" id="loginUsername" class="input input-lg" required placeholder="Username"
+                    autocomplete="username" autofocus>
+                <label class="sr-only" for="loginPassword">Password</label>
+                <input type="password" id="loginPassword" class="input input-lg" required placeholder="Password"
+                    autocomplete="current-password">
+                <button type="submit" class="btn btn-primary btn-lg btn-block">
+                    <span class="btn-text">Log in</span>
                 </button>
-                <div id="loginMessage" class="login-message"></div>
+                <div id="loginMessage" class="login-message" role="alert"></div>
             </form>
 
-            <!-- TOTP (authenticator) second-factor step -->
             <form id="totpForm" class="login-form" style="display: none;">
-                <p class="otp-sent-info">Enter the 6-digit code from your authenticator app.</p>
-                <div class="input-group">
-                    <label for="totpCode">Authenticator code</label>
-                    <input type="text" id="totpCode" inputmode="numeric" autocomplete="one-time-code"
-                        pattern="[0-9]*" maxlength="6" placeholder="6-digit code">
-                </div>
-                <button type="submit" class="login-btn">
-                    <span class="btn-text">Verify &amp; Login</span>
+                <label class="sr-only" for="totpCode">Authenticator code</label>
+                <input type="text" id="totpCode" class="input otp-input" inputmode="numeric"
+                    autocomplete="one-time-code" pattern="[0-9]*" maxlength="6" placeholder="6-digit code"
+                    aria-describedby="totpMessage">
+                <button type="submit" class="btn btn-primary btn-lg btn-block">
+                    <span class="btn-text">Verify</span>
                 </button>
-                <div class="otp-actions">
-                    <button type="button" id="totpBackBtn" class="otp-link">Back to login</button>
-                </div>
-                <div id="totpMessage" class="login-message"></div>
+                <button type="button" id="totpBackBtn" class="btn btn-ghost btn-sm">Back</button>
+                <div id="totpMessage" class="login-message" role="alert"></div>
             </form>
         </div>
-    </div>
+    </main>
 
-    <!-- MAIN APPLICATION WRAPPER -->
+    <!-- App -->
     <div id="mainApp" class="main-app" style="display: none;">
-        <!-- Loading Screen -->
-        <div id="loadingScreen" class="loading-screen">
-            <div class="loading-card" role="status" aria-live="polite" aria-label="Loading">
-                <div class="loading-spinner"></div>
-                <div class="loading-text">Loading</div>
-            </div>
+        <!-- Thin top progress bar; shown by DataManager.setLoadingVisible() -->
+        <div id="loadingScreen" class="loading-bar" role="progressbar" aria-label="Loading" style="display: none;">
+            <span class="loading-text" hidden>Loading</span>
         </div>
+        <div id="srStatus" class="sr-only" role="status"></div>
 
-        <!-- Main App Container -->
-        <div id="appContainer" class="app-container">
+        <div id="appContainer" class="app" data-view="dashboard">
+            <!-- Inside #appContainer so it goes inert with the rest of the page while a dialog is open -->
+            <button type="button" class="skip-link" onclick="document.getElementById('content').focus()">Skip to content</button>
 
-            <!-- Sidebar Navigation -->
-            <aside id="sidebar" class="sidebar">
+            <aside id="sidebar" class="sidebar" aria-label="Sections">
                 <div class="sidebar-header">
-                    <div class="app-logo">
-                        <i data-lucide="database" class="logo-icon"></i>
-                        <h1>LifeVault</h1>
+                    <!-- Workspace button = account menu (Linear-style) -->
+                    <div class="user-menu menu-wrap" id="userMenu">
+                        <button type="button" id="userMenuBtn" class="workspace-btn" aria-haspopup="true"
+                            aria-expanded="false" aria-controls="userDropdown">
+                            <span class="logo-mark" aria-hidden="true"><svg viewBox="0 0 40 40" aria-hidden="true"><path d="M8.5 13.5c4.2-1.6 7.6-1 11.5 1.6v15c-3.9-2.6-7.3-3.2-11.5-1.6zM31.5 13.5c-4.2-1.6-7.6-1-11.5 1.6v15c3.9-2.6 7.3-3.2 11.5-1.6z" fill="#fff"/><path d="M20 12.2c0-3 2-5.2 5.2-5.2 0 3-2.1 5.2-5.2 5.2z" fill="#fff"/></svg></span>
+                            <span class="workspace-name">LifeBook</span>
+                            <i data-lucide="chevron-down" class="workspace-chevron"></i>
+                        </button>
+                        <div class="menu menu-left" id="userDropdown">
+                            <div class="menu-header"><span class="user-name" id="userName">User</span></div>
+                            <button type="button" class="menu-item" id="twoFABtn">
+                                <i data-lucide="shield-check"></i><span>Two-factor</span>
+                            </button>
+                            <button type="button" class="menu-item" id="exportAllBtn">
+                                <i data-lucide="archive"></i><span>Export all</span>
+                            </button>
+                            <div class="menu-row">
+                                <div class="segmented segmented-full" role="group" aria-label="Theme">
+                                    <button type="button" data-theme-set="system" aria-pressed="false">System</button>
+                                    <button type="button" data-theme-set="light" aria-pressed="false">Light</button>
+                                    <button type="button" data-theme-set="dark" aria-pressed="false">Dark</button>
+                                </div>
+                            </div>
+                            <div class="menu-separator"></div>
+                            <button type="button" class="menu-item" id="logoutBtn">
+                                <i data-lucide="log-out"></i><span>Log out</span>
+                            </button>
+                        </div>
                     </div>
-                    <button id="sidebarToggle" class="sidebar-toggle" title="Toggle Sidebar">
-                        <i data-lucide="panel-left-close"></i>
-                    </button>
                 </div>
 
-                <nav class="sidebar-nav">
-                    <!-- Main Section -->
+                <nav class="sidebar-nav" aria-label="Main">
                     <div class="nav-group">
-                        <div class="nav-group-title">Main</div>
-                        <a href="#" class="nav-link active" data-section="dashboard">
-                            <i data-lucide="layout-dashboard" class="nav-icon"></i>
-                            <span>Dashboard</span>
+                        <a href="#/dashboard" class="nav-link active" data-section="dashboard">
+                            <i data-lucide="house" class="nav-icon"></i><span class="nav-label">Home</span>
+                            <span class="nav-badge" id="dueBadge" hidden></span>
                         </a>
                     </div>
-
-                    <!-- Personal Info Section -->
                     <div class="nav-group">
-                        <div class="nav-group-title">Personal Info</div>
-                        <a href="#" class="nav-link" data-section="personal_info">
-                            <i data-lucide="user" class="nav-icon"></i>
-                            <span>Personal Information</span>
+                        <a href="#/stocks" class="nav-link" data-section="stocks">
+                            <i data-lucide="chart-candlestick" class="nav-icon"></i><span class="nav-label">Stocks</span>
+                            <span class="nav-count" id="stocks_count"></span>
                         </a>
-                        <a href="#" class="nav-link" data-section="properties">
-                            <i data-lucide="home" class="nav-icon"></i>
-                            <span>Properties</span>
+                        <a href="#/shareholdings" class="nav-link" data-section="shareholdings">
+                            <i data-lucide="chart-pie" class="nav-icon"></i><span class="nav-label">Shareholdings</span>
+                            <span class="nav-count" id="shareholdings_count"></span>
                         </a>
-                        <a href="#" class="nav-link" data-section="assets">
-                            <i data-lucide="gem" class="nav-icon"></i>
-                            <span>Assets</span>
+                        <a href="#/banking_details" class="nav-link" data-section="banking_details">
+                            <i data-lucide="landmark" class="nav-icon"></i><span class="nav-label">Banks</span>
+                            <span class="nav-count" id="banking_details_count"></span>
+                        </a>
+                        <a href="#/cards" class="nav-link" data-section="cards">
+                            <i data-lucide="credit-card" class="nav-icon"></i><span class="nav-label">Cards</span>
+                            <span class="nav-count" id="cards_count"></span>
+                        </a>
+                        <a href="#/loans" class="nav-link" data-section="loans">
+                            <i data-lucide="hand-coins" class="nav-icon"></i><span class="nav-label">Loans</span>
+                            <span class="nav-count" id="loans_count"></span>
+                        </a>
+                        <a href="#/policies" class="nav-link" data-section="policies">
+                            <i data-lucide="shield" class="nav-icon"></i><span class="nav-label">Insurance</span>
+                            <span class="nav-count" id="policies_count"></span>
+                        </a>
+                        <a href="#/income_sheet" class="nav-link" data-section="income_sheet">
+                            <i data-lucide="arrow-left-right" class="nav-icon"></i><span class="nav-label">Cashflow</span>
+                            <span class="nav-count" id="income_sheet_count"></span>
                         </a>
                     </div>
-
-                    <!-- Family Info Section -->
                     <div class="nav-group">
-                        <div class="nav-group-title">Family Info</div>
-                        <a href="#" class="nav-link" data-section="family_members">
-                            <i data-lucide="users" class="nav-icon"></i>
-                            <span>Family Members</span>
+                        <a href="#/properties" class="nav-link" data-section="properties">
+                            <i data-lucide="building" class="nav-icon"></i><span class="nav-label">Properties</span>
+                            <span class="nav-count" id="properties_count"></span>
                         </a>
-                        <a href="#" class="nav-link" data-section="family-tree">
-                            <i data-lucide="git-branch" class="nav-icon"></i>
-                            <span>Family Tree</span>
+                        <a href="#/assets" class="nav-link" data-section="assets">
+                            <i data-lucide="gem" class="nav-icon"></i><span class="nav-label">Assets</span>
+                            <span class="nav-count" id="assets_count"></span>
                         </a>
                     </div>
-
-                    <!-- Financial Info Section -->
                     <div class="nav-group">
-                        <div class="nav-group-title">Financial Info</div>
-                        <a href="#" class="nav-link" data-section="banking_details">
-                            <i data-lucide="landmark" class="nav-icon"></i>
-                            <span>Banking Details</span>
+                        <a href="#/family-tree" class="nav-link" data-section="family-tree" data-also="family_members">
+                            <i data-lucide="users" class="nav-icon"></i><span class="nav-label">Family</span>
+                            <span class="nav-count" id="family_members_count"></span>
                         </a>
-                        <a href="#" class="nav-link" data-section="income_sheet">
-                            <i data-lucide="file-text" class="nav-icon"></i>
-                            <span>Income Sheet</span>
-                        </a>
-                        <a href="#" class="nav-link" data-section="shareholdings">
-                            <i data-lucide="trending-up" class="nav-icon"></i>
-                            <span>Shareholdings</span>
-                        </a>
-                        <a href="#" class="nav-link" data-section="stocks">
-                            <i data-lucide="bar-chart-3" class="nav-icon"></i>
-                            <span>Stocks & Investments</span>
-                        </a>
-                        <a href="#" class="nav-link" data-section="loans">
-                            <i data-lucide="wallet" class="nav-icon"></i>
-                            <span>Loans</span>
-                        </a>
-                        <a href="#" class="nav-link" data-section="policies">
-                            <i data-lucide="shield" class="nav-icon"></i>
-                            <span>Policies</span>
-                        </a>
-                        <a href="#" class="nav-link" data-section="cards">
-                            <i data-lucide="credit-card" class="nav-icon"></i>
-                            <span>Cards</span>
-                        </a>
-                    </div>
-
-                    <!-- Business Info Section -->
-                    <div class="nav-group">
-                        <div class="nav-group-title">Business Info</div>
-                        <a href="#" class="nav-link" data-section="business_info">
-                            <i data-lucide="building-2" class="nav-icon"></i>
-                            <span>Business Information</span>
-                        </a>
-                    </div>
-
-                    <!-- Reminders Section -->
-                    <div class="nav-group">
-                        <div class="nav-group-title">Reminders</div>
-                        <a href="#" class="nav-link" data-section="reminders">
-                            <i data-lucide="bell" class="nav-icon"></i>
-                            <span>All Reminders</span>
+                        <a href="#/personal_info" class="nav-link" data-section="personal_info">
+                            <i data-lucide="id-card" class="nav-icon"></i><span class="nav-label">Profile</span>
                         </a>
                     </div>
                 </nav>
             </aside>
+            <div class="nav-scrim" id="navScrim"></div>
 
-            <!-- Main Content Area -->
             <main class="main-container">
+                <header class="topbar">
+                    <button type="button" id="mobileMenuBtn" class="icon-btn mobile-menu-btn" aria-label="Menu"
+                        aria-controls="sidebar" aria-expanded="false">
+                        <i data-lucide="menu"></i>
+                    </button>
+                    <h1 id="pageTitle" class="page-title" tabindex="-1">Home</h1>
+                    <span id="pageCount" class="page-count"></span>
+                    <span id="pageStatus" class="page-status"></span>
 
-                <!-- Header -->
-                <header class="header">
-                    <div class="header-left">
-                        <button id="mobileMenuBtn" class="mobile-menu-btn" title="Menu">
-                            <i data-lucide="menu"></i>
-                        </button>
-                        <nav class="breadcrumb" id="breadcrumb">
-                            <a href="#" data-section="dashboard" class="breadcrumb-item">
-                                <i data-lucide="home" class="breadcrumb-icon"></i>
-                                <span>Home</span>
-                            </a>
-                            <span class="breadcrumb-separator">/</span>
-                            <span class="breadcrumb-current">Dashboard</span>
-                        </nav>
+                    <div class="segmented family-switch" role="group" aria-label="Family view">
+                        <button type="button" data-family-view="family-tree" aria-pressed="false">Tree</button>
+                        <button type="button" data-family-view="family_members" aria-pressed="false">List</button>
                     </div>
 
-                    <div class="header-actions">
-                        <!-- Reminder Bell Icon in Header -->
-                        <div id="reminder-indicators" class="reminder-indicators">
-                            <div class="reminder-badge" title="Reminders">
-                                <i data-lucide="bell"></i>
-                                <span id="reminder-count" class="badge" style="display: none;">0</span>
+                    <div class="topbar-actions">
+                        <div class="table-actions">
+                            <div class="search">
+                                <i data-lucide="search"></i>
+                                <input type="search" id="tableSearch" class="input" placeholder="Search"
+                                    aria-label="Search" autocomplete="off">
                             </div>
-                            <div class="reminder-list-container" id="reminder-list-container">
-                                <div class="reminder-list-header">
-                                    <h4>Reminders</h4>
-                                    <span id="reminder-count-header">0 total</span>
-                                </div>
-                                <div class="reminder-list" id="reminder-list">
-                                    <div class="reminder-empty">No reminders</div>
+                            <div class="menu-wrap" id="tableMenu">
+                                <button type="button" class="icon-btn" id="tableMenuBtn" aria-label="More"
+                                    aria-haspopup="true" aria-expanded="false" aria-controls="tableMenuList">
+                                    <i data-lucide="ellipsis"></i>
+                                </button>
+                                <div class="menu" id="tableMenuList">
+                                    <button type="button" id="exportBtn" class="menu-item">
+                                        <i data-lucide="download"></i><span>Export CSV</span>
+                                    </button>
+                                    <button type="button" id="importBtn" class="menu-item">
+                                        <i data-lucide="upload"></i><span>Import</span>
+                                    </button>
                                 </div>
                             </div>
-                        </div>
-
-                        <div class="user-menu" id="userMenu">
-                            <button id="userMenuBtn" class="user-menu-btn" title="User Menu">
-                                <i data-lucide="user-circle"></i>
+                            <button type="button" id="addRecordBtn" class="btn btn-primary" aria-label="New">
+                                <i data-lucide="plus"></i><span class="btn-label">New</span>
                             </button>
-                            <div class="user-dropdown" id="userDropdown">
-                                <div class="user-dropdown-header">
-                                    <i data-lucide="user-circle" class="dropdown-user-icon"></i>
-                                    <div class="user-info">
-                                        <span class="user-name" id="userName">User</span>
-                                        <span class="user-role" id="userRole">Logged In</span>
-                                    </div>
-                                </div>
-                                <div class="user-dropdown-divider"></div>
-                                <button class="dropdown-item" id="twoFABtn">
-                                    <i data-lucide="shield-check"></i>
-                                    <span>Two-Factor Auth</span>
-                                </button>
-                                <button class="dropdown-item" id="logoutBtn">
-                                    <i data-lucide="log-out"></i>
-                                    <span>Logout</span>
-                                </button>
-                            </div>
                         </div>
+                        <button type="button" id="treeAddBtn" class="btn btn-primary tree-actions" aria-label="New member">
+                            <i data-lucide="plus"></i><span class="btn-label">New</span>
+                        </button>
                     </div>
                 </header>
 
-                <!-- Main Content -->
-                <div class="main-content">
+                <div class="main-content" id="content" tabindex="-1">
 
-                    <!-- Dashboard Section -->
-                    <section id="dashboard" class="section-content active">
-
-                        <!-- Welcome Section -->
-                        <div class="dashboard-welcome">
-                            <div class="welcome-content">
-                                <div class="welcome-header">
-                                    <i data-lucide="shield-check" class="welcome-icon"></i>
-                                    <h1 class="welcome-title">Welcome to LifeVault</h1>
-                                    <p class="welcome-subtitle">Your secure personal information management system</p>
-                                </div>
-                                <div class="welcome-stats">
-                                    <div class="welcome-stat">
-                                        <i data-lucide="database" class="welcome-stat-icon"></i>
-                                        <span class="welcome-stat-value" id="totalRecords">0</span>
-                                        <span class="welcome-stat-label">Total Records</span>
-                                    </div>
-                                    <div class="welcome-stat">
-                                        <i data-lucide="bell" class="welcome-stat-icon"></i>
-                                        <span class="welcome-stat-value" id="activeReminders">0</span>
-                                        <span class="welcome-stat-label">Active Reminders</span>
-                                    </div>
-                                </div>
+                    <!-- Home -->
+                    <section id="dashboard" class="section-content home active" aria-labelledby="pageTitle">
+                        <div class="card hero" id="homeNetWorth">
+                            <div class="hero-main">
+                                <div class="hero-greeting" id="homeGreeting"></div>
+                                <div class="networth-label">Net worth</div>
+                                <div class="networth-value" id="netWorthValue"><span class="skeleton-bar w-200"></span></div>
+                                <div class="networth-today" id="netWorthToday"></div>
+                            </div>
+                            <div class="hero-alloc">
+                                <div class="donut-wrap" id="netWorthDonut"></div>
+                                <div class="alloc-list" id="netWorthParts"></div>
                             </div>
                         </div>
 
-                        <!-- Statistics Grid -->
-                        <div class="dashboard-grid">
-                            <div class="stat-card primary" data-section="personal_info">
-                                <div class="stat-header">
-                                    <div class="stat-title">Personal Info</div>
-                                    <i data-lucide="user" class="stat-icon"></i>
-                                </div>
-                                <div class="stat-value" id="personal_info_count">0</div>
-                                <div class="stat-subtitle">
-                                    Records
-                                </div>
-                            </div>
+                        <div class="kpis kpi-cards" id="homeTiles"></div>
 
-                            <div class="stat-card success" data-section="properties">
-                                <div class="stat-header">
-                                    <div class="stat-title">Properties</div>
-                                    <i data-lucide="home" class="stat-icon"></i>
-                                </div>
-                                <div class="stat-value" id="properties_count">0</div>
-                                <div class="stat-subtitle">
-                                    Properties
-                                </div>
+                        <div class="home-cols">
+                            <div class="card panel">
+                                <h2 class="panel-title"><span class="chip c-amber" aria-hidden="true"><i data-lucide="calendar-clock"></i></span>Upcoming
+                                    <span class="panel-actions">
+                                        <button type="button" class="btn btn-ghost btn-sm" id="allRemindersBtn">All reminders</button>
+                                        <button type="button" class="btn btn-secondary btn-sm" id="addReminderBtn"><i data-lucide="plus"></i>Add</button>
+                                    </span>
+                                </h2>
+                                <div id="upcomingReminders" class="list"></div>
                             </div>
-
-                            <div class="stat-card warning" data-section="assets">
-                                <div class="stat-header">
-                                    <div class="stat-title">Assets</div>
-                                    <i data-lucide="gem" class="stat-icon"></i>
+                            <div class="home-side">
+                                <div class="card panel" id="moversCard" hidden>
+                                    <h2 class="panel-title"><span class="chip c-blue" aria-hidden="true"><i data-lucide="trending-up"></i></span>Today's movers</h2>
+                                    <div id="homeMovers" class="list"></div>
                                 </div>
-                                <div class="stat-value" id="assets_count">0</div>
-                                <div class="stat-subtitle">
-                                    Items
-                                </div>
-                            </div>
-
-                            <div class="stat-card info" data-section="banking_details">
-                                <div class="stat-header">
-                                    <div class="stat-title">Bank Accounts</div>
-                                    <i data-lucide="building-2" class="stat-icon"></i>
-                                </div>
-                                <div class="stat-value" id="banking_details_count">0</div>
-                                <div class="stat-subtitle">
-                                    Accounts
-                                </div>
-                            </div>
-
-                            <div class="stat-card primary" data-section="income_sheet">
-                                <div class="stat-header">
-                                    <div class="stat-title">Income Sheet</div>
-                                    <i data-lucide="trending-up" class="stat-icon"></i>
-                                </div>
-                                <div class="stat-value" id="income_sheet_count">0</div>
-                                <div class="stat-subtitle">
-                                    Entries
-                                </div>
-                            </div>
-
-                            <div class="stat-card primary" data-section="stocks">
-                                <div class="stat-header">
-                                    <div class="stat-title">Investments</div>
-                                    <i data-lucide="bar-chart-2" class="stat-icon"></i>
-                                </div>
-                                <div class="stat-value" id="stocks_count">0</div>
-                                <div class="stat-subtitle">
-                                    Holdings
-                                </div>
-                            </div>
-
-                            <div class="stat-card warning" data-section="family_members">
-                                <div class="stat-header">
-                                    <div class="stat-title">Family Members</div>
-                                    <i data-lucide="users" class="stat-icon"></i>
-                                </div>
-                                <div class="stat-value" id="family_members_count">0</div>
-                                <div class="stat-subtitle">
-                                    Members
-                                </div>
-                            </div>
-
-                            <div class="stat-card info" data-section="shareholdings">
-                                <div class="stat-header">
-                                    <div class="stat-title">Shareholding</div>
-                                    <i data-lucide="pie-chart" class="stat-icon"></i>
-                                </div>
-                                <div class="stat-value" id="shareholdings_count">0</div>
-                                <div class="stat-subtitle">
-                                    Share Holdings
-                                </div>
-                            </div>
-
-                            <div class="stat-card primary" data-section="loans">
-                                <div class="stat-header">
-                                    <div class="stat-title">Loans</div>
-                                    <i data-lucide="wallet" class="stat-icon"></i>
-                                </div>
-                                <div class="stat-value" id="loans_count">0</div>
-                                <div class="stat-subtitle">
-                                    Active Loans
-                                </div>
-                            </div>
-                        </div>
-
-                        <!-- Dashboard Sections -->
-                        <div class="dashboard-sections two-column">
-                            <!-- Recent Activity Section -->
-                            <div class="dashboard-section">
-                                <div class="section-header">
-                                    <i data-lucide="trending-up" class="section-icon"></i>
-                                    <h3 class="section-title">Recent Activity</h3>
-                                </div>
-                                <div id="recentActivity">
-                                    <div id="recentActivityList">
-                                        <div class="empty-state">
-                                            <i data-lucide="activity" class="empty-icon"></i>
-                                            <h3>No Recent Activity</h3>
-                                            <p>Start adding data to see your activity timeline</p>
-                                            <button class="btn btn-primary" onclick="app.showSection('personal_info')">
-                                                <span>Add Your First Record</span>
-                                                <span>→</span>
-                                            </button>
-                                        </div>
-                                    </div>
-                                </div>
-                            </div>
-
-                            <!-- Upcoming Reminders Section -->
-                            <div class="dashboard-section">
-                                <div class="section-header">
-                                    <i data-lucide="bell" class="section-icon"></i>
-                                    <h3 class="section-title">Upcoming Reminders</h3>
-                                </div>
-                                <div id="upcomingReminders">
-                                    <div class="empty-state">
-                                        <i data-lucide="bell-off" class="empty-icon"></i>
-                                        <h3>No Upcoming Reminders</h3>
-                                        <p>All your reminders are completed or in the past</p>
-                                        <button class="btn btn-primary" onclick="app.showSection('reminders')">
-                                            <span>Create First Reminder</span>
-                                            <span>→</span>
-                                        </button>
-                                    </div>
+                                <div class="card panel" id="familyCard" hidden>
+                                    <h2 class="panel-title"><span class="chip c-violet" aria-hidden="true"><i data-lucide="users"></i></span>Family</h2>
+                                    <div id="homeFamily" class="fam-strip"></div>
                                 </div>
                             </div>
                         </div>
                     </section>
 
-                    <!-- Table Section (for all data tables) -->
-                    <section id="tableSection" class="section-content">
-                        <div class="table-header">
-                            <div class="table-info">
-                                <h2 id="tableTitle">Data Table</h2>
-                                <p id="tableDescription">Manage your data</p>
-                            </div>
-                            <div class="section-actions">
-                                <button id="exportBtn" class="btn btn-secondary">
-                                    <i data-lucide="download"></i>
-                                    <span>Export</span>
-                                </button>
-                                <button id="importBtn" class="btn btn-secondary">
-                                    <i data-lucide="upload"></i>
-                                    <span>Import</span>
-                                </button>
-                                <button id="addRecordBtn" class="btn btn-primary">
-                                    <i data-lucide="plus"></i>
-                                    <span>Add New</span>
-                                </button>
-                            </div>
-                        </div>
-
-                        <div class="table-controls">
-                            <div class="table-search">
-                                <input type="text" id="tableSearch" class="search-input"
-                                    placeholder="Search in table...">
-                                <i data-lucide="search" class="search-icon"></i>
-                            </div>
-                            <div class="table-filters">
-                                <!-- Filters can be added here dynamically -->
-                            </div>
-                        </div>
-
-                        <!-- Optional chart area for specific tables (e.g., Shareholdings) -->
+                    <!-- Any data table -->
+                    <section id="tableSection" class="section-content" aria-labelledby="pageTitle">
                         <div id="tableChartContainer" class="table-chart-container" style="display: none;"></div>
-
                         <div class="table-container">
                             <table class="data-table">
-                                <thead id="tableHead">
-                                    <tr>
-                                        <th>Loading...</th>
-                                    </tr>
-                                </thead>
-                                <tbody id="tableBody">
-                                    <tr>
-                                        <td>Loading data...</td>
-                                    </tr>
-                                </tbody>
+                                <caption class="sr-only" id="tableCaption"></caption>
+                                <thead id="tableHead"></thead>
+                                <tbody id="tableBody"></tbody>
                             </table>
                         </div>
-
                         <div class="pagination">
-                            <div id="paginationInfo" class="pagination-info">Showing 0 records</div>
+                            <div id="paginationInfo" class="pagination-info"></div>
                             <div class="pagination-controls">
-                                <button id="firstPage" class="pagination-btn">«</button>
-                                <button id="prevPage" class="pagination-btn">‹</button>
+                                <button type="button" id="firstPage" class="icon-btn" aria-label="First page"><i data-lucide="chevrons-left"></i></button>
+                                <button type="button" id="prevPage" class="icon-btn" aria-label="Previous page"><i data-lucide="chevron-left"></i></button>
                                 <div id="paginationPages" class="pagination-pages"></div>
-                                <button id="nextPage" class="pagination-btn">›</button>
-                                <button id="lastPage" class="pagination-btn">»</button>
+                                <button type="button" id="nextPage" class="icon-btn" aria-label="Next page"><i data-lucide="chevron-right"></i></button>
+                                <button type="button" id="lastPage" class="icon-btn" aria-label="Last page"><i data-lucide="chevrons-right"></i></button>
                             </div>
                         </div>
-
                         <div id="emptyState" class="empty-state" style="display: none;">
-                            <div class="empty-icon">📝</div>
-                            <h3>No Records Found</h3>
-                            <p>Start by adding your first record to this section</p>
-                            <button class="btn btn-primary" onclick="app.showRecordForm()">
-                                <span>➕</span>
-                                <span>Add First Record</span>
-                            </button>
+                            <p id="emptyStateText">Nothing here yet</p>
+                            <button type="button" id="emptyStateBtn" class="btn btn-secondary">New</button>
                         </div>
                     </section>
 
-                    <!-- Family Tree Section -->
-                    <section id="familyTreeSection" class="section-content family-tree-section">
-                        <!-- Content will be generated by JavaScript -->
-                    </section>
+                    <!-- Family tree (rendered by app.renderFamilyTree) -->
+                    <section id="familyTreeSection" class="section-content family-tree-section" aria-labelledby="pageTitle"></section>
 
                 </div>
             </main>
         </div>
 
-        <!-- Floating Action Button -->
-        <div class="fab-container">
-            <button id="fabBtn" class="fab-btn" title="Quick Add">
-                <i data-lucide="plus"></i>
-            </button>
-            <div class="fab-menu" id="fabMenu">
-                <button class="fab-item" data-action="add-personal" title="Add Personal Info">
-                    <i data-lucide="user"></i>
-                    <span>Personal</span>
-                </button>
-                <button class="fab-item" data-action="add-family" title="Add Family Member">
-                    <i data-lucide="users"></i>
-                    <span>Family</span>
-                </button>
-                <button class="fab-item" data-action="add-property" title="Add Property">
-                    <i data-lucide="home"></i>
-                    <span>Property</span>
-                </button>
-                <button class="fab-item" data-action="add-reminder" title="Set Reminder">
-                    <i data-lucide="bell"></i>
-                    <span>Reminder</span>
-                </button>
-            </div>
-        </div>
-
-        <!-- Record Form Modal -->
+        <!-- Record modal: create/edit is a centred dialog; .is-viewing turns it into a right-hand sheet -->
         <div id="modalOverlay" class="modal-overlay">
-            <div class="modal">
+            <div class="modal" role="dialog" aria-modal="true" aria-labelledby="modalTitle">
                 <div class="modal-header">
-                    <h3 id="modalTitle">Add Record</h3>
-                    <button id="modalClose" class="modal-close">&times;</button>
+                    <h3 id="modalTitle">New</h3>
+                    <div id="modalHeaderActions" class="modal-header-actions"></div>
+                    <button type="button" id="modalClose" class="icon-btn modal-close" aria-label="Close">
+                        <i data-lucide="x"></i>
+                    </button>
                 </div>
                 <div class="modal-body">
-                    <form id="recordForm" class="record-form">
-                        <div id="formFields" class="form-grid">
-                            <!-- Form fields will be generated dynamically -->
-                        </div>
-
-                        <!-- Note: File uploads are done via table row buttons after record is saved -->
+                    <form id="recordForm" class="record-form" novalidate>
+                        <div id="formFields" class="form-grid"></div>
                     </form>
                 </div>
                 <div class="modal-footer">
-                    <button type="button" id="cancelBtn" class="btn btn-secondary">
-                        <span>Cancel</span>
-                    </button>
+                    <button type="button" id="cancelBtn" class="btn btn-secondary">Cancel</button>
                     <button type="submit" id="saveBtn" class="btn btn-primary" form="recordForm">
-                        <span id="saveBtnText">Save Record</span>
-                        <span>💾</span>
+                        <span id="saveBtnText">Save</span>
                     </button>
                 </div>
             </div>
         </div>
 
-        <!-- File Preview Modal -->
+        <!-- File preview -->
         <div id="filePreviewModal" class="modal-overlay">
-            <div class="modal file-preview-modal">
+            <div class="modal file-preview-modal" role="dialog" aria-modal="true" aria-labelledby="filePreviewTitle">
                 <div class="modal-header">
-                    <h3 id="filePreviewTitle">File Preview</h3>
-                    <button id="filePreviewClose" class="modal-close">&times;</button>
+                    <h3 id="filePreviewTitle">Preview</h3>
+                    <button type="button" id="filePreviewClose" class="icon-btn modal-close" aria-label="Close">
+                        <i data-lucide="x"></i>
+                    </button>
                 </div>
                 <div class="modal-body">
-                    <div id="filePreviewContent">
-                        <!-- Preview content will be inserted here -->
-                    </div>
+                    <div id="filePreviewContent"></div>
                 </div>
                 <div class="modal-footer">
-                    <button type="button" id="filePreviewDownload" class="btn btn-primary">
-                        <span>Download File</span>
-                        <span>📥</span>
-                    </button>
-                    <button type="button" id="filePreviewCloseBtn" class="btn btn-secondary">
-                        <span>Close</span>
-                    </button>
+                    <button type="button" id="filePreviewCloseBtn" class="btn btn-secondary">Close</button>
+                    <button type="button" id="filePreviewDownload" class="btn btn-primary">Download</button>
                 </div>
             </div>
         </div>
 
-        <!-- File View Modal (Separate from record form) -->
+        <!-- Files of one record -->
         <div id="fileViewModalOverlay" class="modal-overlay" style="display: none;">
-            <div class="modal">
+            <div class="modal modal-sm" role="dialog" aria-modal="true" aria-labelledby="fileViewModalTitle">
                 <div class="modal-header">
                     <h3 id="fileViewModalTitle">Files</h3>
-                    <button type="button" id="fileViewModalClose" class="modal-close">&times;</button>
+                    <button type="button" id="fileViewModalClose" class="icon-btn modal-close" aria-label="Close">
+                        <i data-lucide="x"></i>
+                    </button>
                 </div>
-                <div id="fileViewModalBody" class="modal-body">
-                    <!-- File content will be inserted here -->
-                </div>
+                <div id="fileViewModalBody" class="modal-body"></div>
             </div>
         </div>
 
-        <!-- Confirmation Modal -->
+        <!-- Confirm -->
         <div id="confirmModalOverlay" class="modal-overlay">
-            <div class="modal confirmation-modal">
+            <div class="modal modal-confirm" role="alertdialog" aria-modal="true" aria-labelledby="confirmTitle"
+                aria-describedby="confirmMessage">
                 <div class="modal-header">
-                    <h3 id="confirmTitle">Confirm Action</h3>
+                    <h3 id="confirmTitle">Are you sure?</h3>
                 </div>
                 <div class="modal-body">
-                    <p id="confirmMessage">Are you sure you want to proceed?</p>
+                    <p id="confirmMessage">This can't be undone.</p>
                 </div>
                 <div class="modal-footer">
                     <button type="button" id="confirmCancel" class="btn btn-secondary">Cancel</button>
-                    <button type="button" id="confirmOk" class="btn btn-success">Confirm</button>
+                    <button type="button" id="confirmOk" class="btn btn-danger">Delete</button>
                 </div>
             </div>
         </div>
 
-        <!-- Two-Factor Auth Modal -->
+        <!-- Two-factor -->
         <div id="twoFAModalOverlay" class="modal-overlay">
-            <div class="modal">
+            <div class="modal modal-sm" role="dialog" aria-modal="true" aria-labelledby="twoFATitle">
                 <div class="modal-header">
-                    <h3>Two-Factor Authentication</h3>
-                    <button type="button" id="twoFAClose" class="modal-close">&times;</button>
+                    <h3 id="twoFATitle">Two-factor</h3>
+                    <button type="button" id="twoFAClose" class="icon-btn modal-close" aria-label="Close">
+                        <i data-lucide="x"></i>
+                    </button>
                 </div>
                 <div id="twoFABody" class="modal-body"></div>
             </div>
         </div>
 
-        <!-- Toast Container -->
-        <div id="toastContainer" class="toast-container">
-            <!-- Toast notifications will appear here -->
-        </div>
+        <div id="toastContainer" class="toast-container"></div>
+        <input type="file" id="importFileInput" accept=".json,.csv" hidden>
 
-        <!-- Hidden Import File Input -->
-        <input type="file" id="importFileInput" accept=".json,.csv" style="display: none;">
-
-        <!-- Scripts -->
-        <script src="/src/app.js?v=12" type="module"></script>
-        <!-- Reminder Components -->
-        <script src="/js/components/reminderIndicators.js"></script>
-
-        <!-- Initialize Lucide Icons -->
+        <script src="/src/app.js?v=37" type="module"></script>
         <script>
-            lucide.createIcons();
+            window.refreshIcons = () => window.lucide?.createIcons();
+            window.refreshIcons();
         </script>
-
-        <script>
-            // Initialize Lucide icons
-            lucide.createIcons();
-
-            // Re-initialize icons after DOM updates
-            window.refreshIcons = function () {
-                lucide.createIcons();
-            };
-
-            // ========================================
-            // NEW UI FEATURES - Enhanced Interactions
-            // ========================================
-
-            // Collapsible Sidebar
-            const sidebar = document.getElementById('sidebar');
-            const sidebarToggle = document.getElementById('sidebarToggle');
-            const mainContainer = document.querySelector('.main-container');
-
-            sidebarToggle?.addEventListener('click', () => {
-                sidebar.classList.toggle('collapsed');
-                localStorage.setItem('sidebarCollapsed', sidebar.classList.contains('collapsed'));
-                refreshIcons();
-            });
-
-            // Restore sidebar state
-            if (localStorage.getItem('sidebarCollapsed') === 'true') {
-                sidebar?.classList.add('collapsed');
-            }
-
-            // Mobile menu toggle
-            const mobileMenuBtn = document.getElementById('mobileMenuBtn');
-            mobileMenuBtn?.addEventListener('click', () => {
-                sidebar?.classList.toggle('active');
-            });
-
-            // Close sidebar when clicking outside on mobile
-            document.addEventListener('click', (e) => {
-                if (window.innerWidth <= 1024 &&
-                    !sidebar?.contains(e.target) &&
-                    !mobileMenuBtn?.contains(e.target)) {
-                    sidebar?.classList.remove('active');
-                }
-            });
-
-            // Floating Action Button
-            const fabContainer = document.querySelector('.fab-container');
-            const fabBtn = document.getElementById('fabBtn');
-            const fabItems = document.querySelectorAll('.fab-item');
-
-            fabBtn?.addEventListener('click', () => {
-                fabContainer?.classList.toggle('active');
-                fabBtn?.classList.toggle('active');
-            });
-
-            // Close FAB menu when clicking outside
-            document.addEventListener('click', (e) => {
-                if (!fabContainer?.contains(e.target)) {
-                    fabContainer?.classList.remove('active');
-                    fabBtn?.classList.remove('active');
-                }
-            });
-
-            // FAB item actions
-            fabItems.forEach(item => {
-                item.addEventListener('click', () => {
-                    const action = item.dataset.action;
-                    if (action && window.app) {
-                        switch (action) {
-                            case 'add-personal':
-                                window.app.showSection('personal_info');
-                                window.app.showRecordForm();
-                                break;
-                            case 'add-family':
-                                window.app.showSection('family_members');
-                                window.app.showRecordForm();
-                                break;
-                            case 'add-property':
-                                window.app.showSection('properties');
-                                window.app.showRecordForm();
-                                break;
-                            case 'add-reminder':
-                                window.app.showSection('reminders');
-                                window.app.showRecordForm();
-                                break;
-                        }
-                    }
-                    fabContainer?.classList.remove('active');
-                    fabBtn?.classList.remove('active');
-                });
-            });
-
-            // Breadcrumb update helper
-            window.updateBreadcrumb = function (section, title) {
-                const breadcrumbCurrent = document.querySelector('.breadcrumb-current');
-                if (breadcrumbCurrent && title) {
-                    breadcrumbCurrent.textContent = title;
-                }
-            };
-
-            // User Menu Dropdown
-            const userMenu = document.getElementById('userMenu');
-            const userMenuBtn = document.getElementById('userMenuBtn');
-            const logoutBtn = document.getElementById('logoutBtn');
-            const userName = document.getElementById('userName');
-
-            // Update username from auth
-            if (window.dashboardAuth?.currentUser?.username) {
-                userName.textContent = window.dashboardAuth.currentUser.username;
-            }
-
-            userMenuBtn?.addEventListener('click', (e) => {
-                e.stopPropagation();
-                userMenu?.classList.toggle('active');
-            });
-
-            // Close dropdown when clicking outside
-            document.addEventListener('click', (e) => {
-                if (!userMenu?.contains(e.target)) {
-                    userMenu?.classList.remove('active');
-                }
-            });
-
-            // Logout button handler
-            logoutBtn?.addEventListener('click', () => {
-                logout();
-                userMenu?.classList.remove('active');
-            });
-
-            // Add ripple effect to buttons
-            document.querySelectorAll('.btn, .nav-link, .fab-btn, .fab-item, .dropdown-item').forEach(btn => {
-                btn.addEventListener('click', function (e) {
-                    const rect = this.getBoundingClientRect();
-                    const ripple = document.createElement('span');
-                    ripple.style.cssText = `
-                        position: absolute;
-                        background: rgba(255,255,255,0.3);
-                        border-radius: 50%;
-                        transform: scale(0);
-                        animation: ripple 0.6s linear;
-                        pointer-events: none;
-                    `;
-                    const size = Math.max(rect.width, rect.height);
-                    ripple.style.width = ripple.style.height = size + 'px';
-                    ripple.style.left = e.clientX - rect.left - size / 2 + 'px';
-                    ripple.style.top = e.clientY - rect.top - size / 2 + 'px';
-                    this.style.position = 'relative';
-                    this.style.overflow = 'hidden';
-                    this.appendChild(ripple);
-                    setTimeout(() => ripple.remove(), 600);
-                });
-            });
-
-            // Add ripple animation
-            const style = document.createElement('style');
-            style.textContent = `
-                @keyframes ripple {
-                    to {
-                        transform: scale(4);
-                        opacity: 0;
-                    }
-                }
-            `;
-            document.head.appendChild(style);
-
-            console.log('Enhanced UI features loaded');
-        </script>
-
     </div>
 </body>
 
