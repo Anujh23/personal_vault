@@ -23,6 +23,7 @@ from routes.auth_routes import router as auth_router
 from routes.crud_routes import router as crud_router
 from routes.file_routes import router as file_router
 from routes.reminder_routes import router as reminder_router
+from routes.vault_routes import router as vault_router
 
 
 # ─── Structured JSON Logging ─────────────────────────────────────
@@ -195,6 +196,7 @@ async def serve_index():
 app.include_router(auth_router)
 app.include_router(reminder_router)
 app.include_router(file_router)
+app.include_router(vault_router)
 app.include_router(crud_router)
 
 

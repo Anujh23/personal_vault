@@ -105,9 +105,9 @@ const kpi = (label, value, delta = '', go = '', ico = '') =>
     `<${go ? `button type="button" data-go="${go}"` : 'div'} class="kpi"><div class="kpi-head">${ico}<span class="kpi-label">${label}</span></div><div class="kpi-value">${value}</div>${delta ? `<div class="kpi-delta">${delta}</div>` : ''}</${go ? 'button' : 'div'}>`;
 
 // How a field renders, inferred from its name and type.
-const SECRET_FIELDS = new Set(['password', 'cvv']);
+const SECRET_FIELDS = new Set(['password', 'cvv', 'pin', 'secret_notes']);
 const MASKED_FIELDS = new Set(['card_number', 'card_no', 'account_number', 'aadhar', 'pan_number', 'bank_account']);
-const ID_FIELDS = new Set(['ifsc_code', 'gst_number', 'policy_number', 'registration_number', 'branch_code', 'serial_no', 'login_id', 'user_id_bank']);
+const ID_FIELDS = new Set(['ifsc_code', 'gst_number', 'policy_number', 'registration_number', 'branch_code', 'serial_no', 'login_id', 'user_id_bank', 'customer_id']);
 const PERSON_FIELDS = new Set(['family_member_id', 'father_id', 'mother_id']);
 const INT_FIELDS = new Set(['rooms_count', 'equity_shares', 'quantity', 'employee_count', 'loan_term_years', 'loan_term_months', 'premium_paying_term', 'loan_tenure_years', 'repeat_interval', 'related_record_id', 'bill_generation_date', 'payment_due_date']);
 const STATUS_BAD = new Set(['lapsed', 'overdue', 'expired', 'blocked', 'lost', 'stolen', 'high']);
@@ -152,6 +152,14 @@ const GLOBAL_LABELS = {
 const chip = (inner, color = 'slate', { round = false, text = false } = {}) =>
     `<span class="chip c-${color}${round ? ' chip-round' : ''}${text ? ' chip-text' : ''}" aria-hidden="true">${inner}</span>`;
 const chipIcon = (name, color) => chip(icon(name), color);
+/** A saved link as a safe web address (http/https only, "hdfcbank.com" becomes https://hdfcbank.com), and its host for display. */
+const safeLink = (v) => {
+    const s = String(v ?? '').trim();
+    if (!s) return '';
+    try { const u = new URL(/^[a-z][a-z0-9+.-]*:/i.test(s) ? s : `https://${s}`); return /^https?:$/.test(u.protocol) ? u.href : ''; } catch (e) { return ''; }
+};
+const linkHost = (v) => { const h = safeLink(v); return h ? new URL(h).host.replace(/^www\./, '') : ''; };
+const LOGIN_ICON = { Bank: 'landmark', Card: 'credit-card', 'Demat / Broker': 'trending-up', Insurance: 'shield', Email: 'mail', Government: 'building-2', 'Tax / GST': 'receipt', Utility: 'plug', Shopping: 'shopping-bag', Work: 'briefcase' };
 const chipText = (t, color, round = false) => chip(esc(String(t || '?').replace(/[^A-Za-z0-9]/g, '').slice(0, 2).toUpperCase() || '?'), color, { round, text: true });
 const genHue = (rel) => {
     const k = String(rel || '').toLowerCase();
@@ -168,6 +176,7 @@ const LEAD = {
     assets: (r) => chipIcon({ Vehicle: 'car', Jewelry: 'gem', Electronics: 'laptop', Furniture: 'sofa', Appliance: 'refrigerator' }[r.asset_type] || 'package', 'amber'),
     banking_details: (r) => chipText(initials(r.bank_name || r.name), 'teal'),
     cards: (r) => chipIcon('credit-card', r.card_type === 'Credit' ? 'violet' : 'teal'),
+    logins: (r) => chipIcon(LOGIN_ICON[r.category] || 'key-round', 'violet'),
     stocks: (r) => chipText(r.stock_name || r.name, 'blue'),
     shareholdings: (r) => chipText(initials(r.company_name), 'orange'),
     loans: (r) => chipIcon({ Home: 'house', Vehicle: 'car', Education: 'graduation-cap', Property: 'building' }[r.loan_type] || 'hand-coins', 'rose'),
@@ -258,6 +267,7 @@ const SUMMARY = {
     assets: (rows) => [['Value', money(sum(rows, r => toNum(r.current_value) ?? toNum(r.purchase_price)), { compact: true })], ['Bought for', money(sum(rows, r => r.purchase_price), { compact: true })], ['Under warranty', rows.filter(r => (daysFromToday(r.warranty_expiry_date) ?? -1) >= 0).length]],
     banking_details: (rows) => [['Savings', rows.filter(r => r.account_type === 'Savings').length], ['Current', rows.filter(r => r.account_type === 'Current').length], ['Deposits', rows.filter(r => /deposit/i.test(r.account_type || '')).length]],
     cards: (rows) => [['Credit', rows.filter(r => r.card_type === 'Credit').length], ['Debit', rows.filter(r => r.card_type === 'Debit').length], ['Expiring in 90 days', rows.filter(r => { const n = daysFromToday(r.expiry_date); return n !== null && n >= 0 && n <= 90; }).length]],
+    logins: (rows) => [['Saved', rows.length], ['Banks', rows.filter(r => r.category === 'Bank').length], ['No password yet', rows.filter(r => !r._secret?.includes('password')).length]],
     loans: (rows, a) => {
         const act = rows.filter(r => ['Active', 'Overdue'].includes(r.loan_status));
         return [['Outstanding', money(act.reduce((t, l) => t + a.loanOutstanding(l), 0), { compact: true })], ['EMIs / mo', money(sum(act, l => l.emi_amount))], ['Active', act.length]];
@@ -427,6 +437,21 @@ const VIEW = {
         labels: { title: 'Title', reminder_date: 'When', reminder_type: 'Type', priority: 'Priority', repeat_type: 'Repeats', repeat_interval: 'Every', related_table: 'Related to', related_record_id: 'Record', files: 'Attachments' },
         list: ['title', { f: 'reminder_date', value: (r) => (['Completed', 'Cancelled'].includes(r.status) ? 1e13 : 0) + (parseDate(r.reminder_date)?.getTime() ?? 0), render: (r, a) => ['Completed', 'Cancelled'].includes(r.status) ? `${esc(fmtDate(r.reminder_date))} <span class="sr-only">(${esc(r.status.toLowerCase())})</span>` : a.formatValue({ name: 'reminder_date', type: 'datetime-local' }, r.reminder_date, r, { list: true, rel: true }) }, { f: 'reminder_type', p: 2 }, { f: 'priority', p: 2 }],
         groups: [['Basics', ['title', 'reminder_date', 'reminder_type', 'priority', 'repeat_type', 'repeat_interval']], ['More', ['description', 'status', 'related_table', 'related_record_id', 'files']]],
+    },
+    logins: {
+        noun: 'login',
+        lazySecrets: true,  // secrets aren't in the list data: fetched per entry on Show/Copy (/api/logins/:id/secrets)
+        noFiles: true,      // attachments are stored unencrypted, so none here
+        title: (r) => r.name,
+        labels: { name: 'Site', category: 'Category', family_member_id: 'Whose', url: 'Link', login_id: 'Login ID', customer_id: 'Customer ID', password: 'Password', pin: 'PIN', registered_mobile: 'Mobile', registered_email: 'Email', secret_notes: 'Secret notes' },
+        list: [
+            { key: 'site', label: 'Site', primary: true, value: (r) => (r.name || '').toLowerCase(), render: (r) => `${esc(r.name || 'Login')}${linkHost(r.url) ? `<span class="cell-sub">${esc(linkHost(r.url))}</span>` : ''}` },
+            'login_id',
+            { key: 'pw', label: 'Password', value: (r) => (r._secret?.includes('password') ? 1 : 0), render: (r) => r._secret?.includes('password') ? '<span aria-hidden="true">••••••</span><span class="sr-only">saved</span>' : '<span class="muted">—</span>' },
+            { f: 'category', p: 2 }, { f: 'family_member_id', p: 3 },
+        ],
+        groups: [['Login', ['name', 'category', 'family_member_id', 'url', 'login_id', 'customer_id', 'password', 'pin']], ['Recovery', ['registered_mobile', 'registered_email', 'secret_notes']]],
+        sheetRows: { url: (r) => { const h = safeLink(r.url); return [['Link', h ? `<a href="${esc(h)}" target="_blank" rel="noopener noreferrer">${esc(linkHost(r.url))}</a>` : esc(r.url)]]; } },
     },
     cards: {
         noun: 'card',
@@ -932,6 +957,24 @@ class DataManager {
                 ]
             },
 
+            logins: {
+                name: "Passwords",
+                icon: "🔑",
+                fields: [
+                    { name: 'name', label: 'Site or bank', type: 'text', required: true, placeholder: 'e.g. HDFC NetBanking' },
+                    { name: 'category', label: 'Category', type: 'select', options: ['Bank', 'Card', 'Demat / Broker', 'Insurance', 'Email', 'Government', 'Tax / GST', 'Utility', 'Shopping', 'Work', 'Other'] },
+                    { name: 'family_member_id', label: 'Whose', type: 'family_member_select' },
+                    { name: 'url', label: 'Link', type: 'text', placeholder: 'https://' },
+                    { name: 'login_id', label: 'Login ID / username', type: 'text' },
+                    { name: 'customer_id', label: 'Customer / client ID', type: 'text' },
+                    { name: 'password', label: 'Password', type: 'password' },
+                    { name: 'pin', label: 'PIN / MPIN', type: 'password' },
+                    { name: 'registered_mobile', label: 'Registered mobile', type: 'tel' },
+                    { name: 'registered_email', label: 'Registered email', type: 'email' },
+                    { name: 'secret_notes', label: 'Secret notes (security answers, etc.)', type: 'textarea' }
+                ]
+            },
+
             cards: {
                 name: "Cards",
                 icon: "💳",
@@ -967,6 +1010,7 @@ class DataManager {
             loans: [],
             income_sheet: [],
             reminders: [],
+            logins: [],
             cards: []
         };
     }
@@ -2816,6 +2860,11 @@ class DataManager {
         document.getElementById('modalHeaderActions').innerHTML = '';
         document.getElementById('recordForm')?.reset();
         await this.generateFormFields(table.fields, recordId);
+        if (VIEW[tableName]?.lazySecrets && recordId) {
+            // Saved secrets never come back to the form: blank keeps them (the server skips blank secrets).
+            const rec = await this.findRecord(tableName, recordId);
+            (rec?._secret || []).forEach(n => { const el = document.getElementById(n); if (el) el.placeholder = 'Saved · leave blank to keep'; });
+        }
         if (tableName === 'reminders' && recordId) {
             const fileField = table.fields.find(f => f.type === 'file');
             if (fileField) await this.loadReminderFiles(recordId, fileField.name);
@@ -2840,6 +2889,7 @@ class DataManager {
         this.currentTable = tableName;
         this._viewing = { table: tableName, id: record.id };
         this._secrets = new Map();
+        this._revealed = null;
         if (!this._familyMembers?.length) this._familyMembers = await this.getTableData('family_members');
 
         const title = this.recordTitle(tableName, record);
@@ -2858,7 +2908,7 @@ class DataManager {
             ${this.sheetFacts(tableName, record)}
             ${groups || '<p class="list-empty">No details</p>'}
             ${tableName === 'family_members' ? '<h4 class="sheet-section-title">Linked</h4><div id="sheetLinked"><div class="list-empty">Loading…</div></div>' : ''}
-            <h4 class="sheet-section-title">Files</h4><div id="sheetFiles"><div class="list-empty">Loading…</div></div>
+            ${VIEW[tableName]?.noFiles ? '' : '<h4 class="sheet-section-title">Files</h4><div id="sheetFiles"><div class="list-empty">Loading…</div></div>'}
             ${meta ? `<p class="sheet-meta">${esc(meta)}</p>` : ''}`;
 
         const overlay = document.getElementById('modalOverlay');
@@ -2945,7 +2995,6 @@ class DataManager {
         }
 
         log('📋 Raw form data keys:', Object.keys(recordData));
-        log('📋 Raw form data:', recordData);
 
         // FALLBACK: If FormData is empty, manually collect from inputs
         if (Object.keys(recordData).length === 0) {
@@ -2956,7 +3005,7 @@ class DataManager {
                 const inputs = formFields.querySelectorAll('input, select, textarea');
                 log('🔍 Found inputs:', inputs.length);
                 inputs.forEach((input, i) => {
-                    log(`  Input ${i}: name="${input.name}", id="${input.id}", type="${input.type}", value="${input.value?.substring(0, 30)}"`);
+                    log(`  Input ${i}: name="${input.name}", type="${input.type}"`);
                     if (input.name) {
                         recordData[input.name] = input.value;
                     }
@@ -2980,12 +3029,15 @@ class DataManager {
             recordData.priority = recordData.priority.toLowerCase();
         }
 
+        if (this.editingRecord && VIEW[this.currentTable]?.lazySecrets) {
+            for (const key of Object.keys(recordData)) if (SECRET_FIELDS.has(key) && recordData[key] === '') delete recordData[key];
+        }
         for (const key of Object.keys(recordData)) {
             if (recordData[key] instanceof File) delete recordData[key];
             else if (recordData[key] === '' && key !== 'name' && !this.editingRecord) delete recordData[key];
         }
 
-        log('📋 Final data to send:', recordData);
+        log('📋 Final keys to send:', Object.keys(recordData));
 
         try {
             let result;
@@ -2994,7 +3046,7 @@ class DataManager {
             if (this.editingRecord) {
                 // Update existing record
                 log('🔄 Making PUT request to:', `${endpoint}/${this.editingRecord}`);
-                log('📦 Request data:', recordData);
+                log('📦 Request keys:', Object.keys(recordData));
                 result = await this.apiRequest(`${endpoint}/${this.editingRecord}`, 'PUT', recordData);
                 log('✅ Update successful:', result);
                 this.showToast('Saved', 'success');
@@ -3152,6 +3204,9 @@ class DataManager {
         }
         this._viewing = null;
         this._secrets = null;
+        this._revealed = null;
+        clearTimeout(this._hideSecretsT);
+        if (viewing) document.getElementById('formFields').innerHTML = '';
         // A sheet may have switched tables (e.g. a person link); restore the table the screen shows.
         if (this.tables[this.currentSection]) this.currentTable = this.currentSection;
         else if (this.currentSection === 'family-tree') this.currentTable = 'family_members';
@@ -3620,7 +3675,7 @@ class DataManager {
         if (!box) return;
         const items = (this.activityLog || []).filter(a => a.action && a.tableName).slice(0, 8);
         if (!items.length) { box.innerHTML = '<div class="list-empty">Nothing yet</div>'; return; }
-        const verb = { CREATE: 'Added', UPDATE: 'Edited', DELETE: 'Deleted' };
+        const verb = { CREATE: 'Added', UPDATE: 'Edited', DELETE: 'Deleted', VIEW_SECRET: 'Viewed password' };
         box.innerHTML = items.map(a => {
             const details = typeof a.details === 'string' ? safeJSON(a.details) : a.details;
             const b = details?.body || {};
@@ -4167,7 +4222,8 @@ class DataManager {
     sheetRow(tableName, name, record, title = '') {
         const field = this.tables[tableName].fields.find(f => f.name === name);
         const raw = record[name];
-        if (!field || field.type === 'file' || this.isUnknown(tableName, name, raw)) return '';
+        const lazy = !!VIEW[tableName]?.lazySecrets && SECRET_FIELDS.has(name) && !!record._secret?.includes(name);
+        if (!field || field.type === 'file' || (!lazy && this.isUnknown(tableName, name, raw))) return '';
         const own = VIEW[tableName]?.sheetRows?.[name];
         if (own) return own(record).map(([l, v]) => `<dt>${esc(l)}</dt><dd><span class="value">${v}</span></dd>`).join('');
         const fmt = fieldFormat(field);
@@ -4180,7 +4236,7 @@ class DataManager {
         let actions = '';
         const keep = (secret) => { const k = `s${this._secrets.size + 1}`; this._secrets.set(k, String(secret)); return k; };
         if (fmt === 'secret' || fmt === 'masked') {
-            const k = keep(raw);
+            const k = lazy ? (() => { const id = `s${this._secrets.size + 1}`; this._secrets.set(id, { lazy: name }); return id; })() : keep(raw);
             value = `<span data-secret-value="${k}" data-kind="${fmt}">${fmt === 'secret' ? '••••••' : masked(raw)}</span>`;
             actions = `<button type="button" class="icon-btn" data-reveal="${k}" aria-label="Show ${esc(label)}" aria-pressed="false">${icon('eye')}</button><button type="button" class="icon-btn" data-copy="${k}" aria-label="Copy ${esc(label)}">${icon('copy')}</button>`;
         } else if (fmt === 'id') {
@@ -4189,6 +4245,42 @@ class DataManager {
             value = `<button type="button" class="link-btn" data-member="${esc(raw)}">${esc(this.personName(raw))}</button>`;
         }
         return `<dt>${esc(label)}</dt><dd><span class="value">${value}</span>${actions ? `<span class="kv-actions">${actions}</span>` : ''}</dd>`;
+    }
+
+    /** Passwords-type sections exist only for accounts the server allows (VAULT_USERS); the server enforces it, this hides them. */
+    applyVaultAccess(ok) {
+        this._vaultTables = this._vaultTables || Object.fromEntries(Object.keys(VIEW).filter(t => VIEW[t].lazySecrets && this.tables[t]).map(t => [t, this.tables[t]]));
+        for (const [t, def] of Object.entries(this._vaultTables)) {
+            if (ok) this.tables[t] = def; else delete this.tables[t];
+            document.querySelectorAll(`[data-section="${t}"]`).forEach(el => { el.hidden = !ok; });
+        }
+        if (!ok && this._vaultTables[this.currentSection]) this.showSection('dashboard');
+    }
+
+    /** A sheet secret by key. Passwords-type tables fetch the entry's secrets once, on the first Show/Copy. null = couldn't fetch. */
+    async sheetSecret(k) {
+        const s = this._secrets?.get(k);
+        if (!s || typeof s !== 'object') return s || '';
+        const v = this._viewing;
+        if (!this._revealed || this._revealed.id !== v?.id) {
+            try {
+                const res = await this.apiRequest(`/api/${v.table}/${v.id}/secrets`, 'GET', null, { showLoader: false, quiet: true });
+                this._revealed = { id: v.id, data: res?.data || {} };
+            } catch (err) {
+                this.showToast(err?.message || 'Couldn\'t load the password', 'error');
+                return null;
+            }
+        }
+        return this._revealed.data[s.lazy] || '';
+    }
+
+    /** Shown passwords hide again, and the fetched copy is dropped, 30 seconds after the last Show/Copy. */
+    hideSecretsSoon() {
+        clearTimeout(this._hideSecretsT);
+        this._hideSecretsT = setTimeout(() => {
+            document.querySelectorAll('#modalOverlay [data-reveal][aria-pressed="true"]').forEach(b => b.click());
+            this._revealed = null;
+        }, 30000);
     }
 
     // Blank, or a zero that means "not known" for this table (VIEW.zeroIsBlank).
@@ -4219,16 +4311,23 @@ class DataManager {
             const k = reveal.dataset.reveal;
             const span = overlay.querySelector(`[data-secret-value="${k}"]`);
             const shown = reveal.getAttribute('aria-pressed') === 'true';
-            const secret = this._secrets?.get(k) || '';
-            if (span) span.textContent = shown ? (span.dataset.kind === 'secret' ? '••••••' : `•••• ${last4(secret)}`) : secret;
-            reveal.setAttribute('aria-pressed', String(!shown));
-            reveal.innerHTML = icon(shown ? 'eye' : 'eye-off');
-            window.refreshIcons?.();
+            (shown ? Promise.resolve('') : this.sheetSecret(k)).then(secret => {
+                if (!shown && secret === null) return;
+                if (span) span.textContent = shown ? (span.dataset.kind === 'secret' ? '••••••' : `•••• ${last4(this._secrets?.get(k) || '')}`) : secret;
+                reveal.setAttribute('aria-pressed', String(!shown));
+                reveal.innerHTML = icon(shown ? 'eye' : 'eye-off');
+                window.refreshIcons?.();
+                if (!shown && v && VIEW[v.table]?.lazySecrets) this.hideSecretsSoon();
+            });
             return;
         }
         const copy = e.target.closest('[data-copy]');
         if (copy) {
-            navigator.clipboard?.writeText(this._secrets?.get(copy.dataset.copy) || '').then(() => this.showToast('Copied', 'success'), () => this.showToast('Copy failed', 'error'));
+            this.sheetSecret(copy.dataset.copy).then(secret => {
+                if (secret === null) return;
+                navigator.clipboard?.writeText(secret).then(() => this.showToast('Copied', 'success'), () => this.showToast('Copy failed', 'error'));
+                if (v && VIEW[v.table]?.lazySecrets) this.hideSecretsSoon();
+            });
             return;
         }
         if (!v) return;
@@ -4241,7 +4340,7 @@ class DataManager {
 
     async loadSheetFiles(tableName, record) {
         const box = document.getElementById('sheetFiles');
-        if (!box) return;
+        if (!box || VIEW[tableName]?.noFiles) return;
         const reminders = tableName === 'reminders';
         try {
             const res = await this.apiRequest(reminders ? `/api/reminders/${record.id}/files` : `/files/record/${tableName}/${record.id}`, 'GET', null, { showLoader: false });
@@ -6017,6 +6116,18 @@ function showDashboard() {
     shell?.classList.add('is-entering');
     setTimeout(() => shell?.classList.remove('is-entering'), 1800);
 
+    // Passwords only for allowed accounts. A login saved before this flag existed is re-checked with the server.
+    window.app?.applyVaultAccess(!!user.canSeePasswords);
+    window.app?.apiRequest('/auth/me', 'GET', null, { showLoader: false, quiet: true }).then(r => {
+        if (!r?.user || !dashboardAuth.currentUser) return;
+        const ok = !!r.user.canSeePasswords;
+        if (ok !== !!dashboardAuth.currentUser.canSeePasswords) {
+            dashboardAuth.currentUser.canSeePasswords = ok;
+            try { localStorage.setItem('dashboardAuthState', JSON.stringify(dashboardAuth)); } catch (e) { }
+            window.app.applyVaultAccess(ok);
+        }
+    }).catch(() => { });
+
     // Load the screen the URL points at (Home by default) and the reminders bell.
     window.app?.route();
     window.app?.refreshDueBadge();
@@ -6034,6 +6145,7 @@ function showDashboard() {
 }
 
 function logout() {
+    if (window.app) { window.app._revealed = null; window.app._secrets = null; window.app.closeModal?.(); window.app._tableCache?.clear(); window.app.applyVaultAccess?.(false); }
     if (window.app && typeof window.app.logActivity === 'function' && dashboardAuth.currentUser) {
         window.app.logActivity(`User ${dashboardAuth.currentUser.username} logged out`);
     }

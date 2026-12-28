@@ -8,6 +8,17 @@ from database import query_one, execute
 logger = logging.getLogger(__name__)
 security = HTTPBearer()
 
+# Never written to the activity log, whatever the table.
+_HIDDEN_KEYS = {"password", "passwd", "cvv", "pin", "secret_notes", "totp_secret", "currentpassword", "newpassword"}
+
+
+def _redact(data):
+    if isinstance(data, dict):
+        return {k: ("[hidden]" if str(k).lower() in _HIDDEN_KEYS and v not in (None, "") else _redact(v)) for k, v in data.items()}
+    if isinstance(data, list):
+        return [_redact(v) for v in data]
+    return data
+
 
 async def get_current_user(
     credentials: HTTPAuthorizationCredentials = Depends(security),
@@ -53,7 +64,7 @@ async def log_activity(
         except Exception:
             pass
 
-        details = json.dumps({"body": body, "result": response_data})
+        details = json.dumps({"body": _redact(body), "result": _redact(response_data)})
 
         await execute(
             """INSERT INTO activity_logs (user_id, action, table_name, record_id, details, ip_address)

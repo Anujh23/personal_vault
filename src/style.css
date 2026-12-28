@@ -1556,3 +1556,7 @@ button.cf-acc:hover { background: var(--hover); }
   .app { display: block; height: auto; }
   .main-container, .main-content { height: auto; overflow: visible; }
 }
+
+/* Passwords: a shown secret note keeps its line breaks. */
+[data-secret-value] { white-space: pre-wrap; overflow-wrap: anywhere; }
+.nav-link[hidden] { display: none !important; }

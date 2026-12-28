@@ -59,7 +59,27 @@ async def ensure_schema():
         # Authenticator-app (TOTP) 2FA.
         await conn.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS totp_secret TEXT")
         await conn.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS totp_enabled BOOLEAN NOT NULL DEFAULT FALSE")
-    logger.info("Schema ensured (stocks.quantity, users.totp_*)")
+        # Passwords section: password, pin and secret_notes hold ciphertext only (backend/vault.py).
+        await conn.execute("""
+            CREATE TABLE IF NOT EXISTS logins (
+                id SERIAL PRIMARY KEY,
+                user_id INTEGER REFERENCES users(id) ON DELETE CASCADE,
+                family_member_id INTEGER REFERENCES family_members(id) ON DELETE SET NULL,
+                name VARCHAR(200) NOT NULL,
+                category VARCHAR(50),
+                url TEXT,
+                login_id TEXT,
+                customer_id VARCHAR(100),
+                password TEXT,
+                pin TEXT,
+                registered_mobile VARCHAR(30),
+                registered_email VARCHAR(200),
+                secret_notes TEXT,
+                created_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP,
+                updated_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP,
+                files JSONB DEFAULT '[]'::jsonb
+            )""")
+    logger.info("Schema ensured (stocks.quantity, users.totp_*, logins)")
 
 
 async def close_pool():

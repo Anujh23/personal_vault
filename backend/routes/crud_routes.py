@@ -1,4 +1,5 @@
 import json
+import re
 import asyncio
 import logging
 import time
@@ -11,6 +12,7 @@ from decimal import Decimal, InvalidOperation
 from fastapi import APIRouter, Depends, HTTPException, Request, Query
 from dependencies import get_current_user, log_activity
 from database import query, query_one
+import vault
 
 logger = logging.getLogger(__name__)
 
@@ -61,6 +63,10 @@ TABLE_CONFIG = {
     "cards": {
         "columns": ["family_member_id", "card_type", "card_network", "bank_name", "card_holder_name", "card_number", "expiry_date", "cvv", "status", "daily_limit", "bill_generation_date", "payment_due_date", "notes"],
         "required": ["family_member_id", "card_type", "bank_name", "card_holder_name", "card_number", "expiry_date"],
+    },
+    "logins": {
+        "columns": ["family_member_id", "name", "category", "url", "login_id", "customer_id", "password", "pin", "registered_mobile", "registered_email", "secret_notes"],
+        "required": ["name"],
     },
     "reminders": {
         "columns": ["title", "description", "reminder_date", "reminder_type", "priority", "status", "related_table", "related_record_id", "repeat_type", "repeat_interval"],
@@ -138,8 +144,25 @@ def _row_to_dict(row) -> dict:
     return d
 
 
-def _rows_to_list(rows) -> list[dict]:
-    return [_row_to_dict(r) for r in rows]
+def _rows_to_list(rows, table: str | None = None) -> list[dict]:
+    return [vault.public_row(table, _row_to_dict(r)) for r in rows]
+
+
+def _db_error(table: str, action: str, e: Exception) -> HTTPException:
+    """asyncpg errors carry 'Failing row contains (...)', i.e. stored values: log and return only what failed."""
+    col = getattr(e, "column_name", None)
+    what = getattr(e, "constraint_name", None) or col
+    logger.error("%s %s failed: %s%s", action, table, type(e).__name__, f" ({what})" if what else "")
+    if type(e).__name__ == "NotNullViolationError" and col:
+        return HTTPException(status_code=400, detail=f"Missing required field: {col}")
+    return HTTPException(status_code=400, detail=f"Couldn't save: {type(e).__name__}{f' ({what})' if what else ''}")
+
+
+def _check_url(table: str, data: dict):
+    """A link must be a web address: no javascript: or other schemes."""
+    url = str(data.get("url") or "").strip()
+    if table == "logins" and url and re.match(r"^[a-z][a-z0-9+.-]*:", url, re.I) and not re.match(r"^https?://", url, re.I):
+        raise HTTPException(status_code=400, detail="Link must start with http:// or https://")
 
 
 async def _is_statement_line(table: str, record_id: int) -> bool:
@@ -159,6 +182,9 @@ async def dashboard_stats(user: dict = Depends(get_current_user)):
     count_sql = f"SELECT {', '.join(count_parts)}"
     count_row = await query_one(count_sql)
     stats = {t: int(count_row[t]) for t in TABLE_CONFIG}
+    if not await vault.can_see(user["id"]):
+        for t in vault.SECRET_COLUMNS:
+            stats.pop(t, None)
 
     # File counts — single query across all entity tables
     entity_tables = [
@@ -203,9 +229,10 @@ async def activity_logs(
                   al.ip_address, al.created_at, u.username, u.full_name
            FROM activity_logs al
            LEFT JOIN users u ON al.user_id = u.id
+           WHERE $2 OR NOT (al.table_name = ANY($3::text[]))
            ORDER BY al.created_at DESC
            LIMIT $1""",
-        limit,
+        limit, await vault.can_see(user["id"]), list(vault.SECRET_COLUMNS),
     )
     return {"success": True, "data": _rows_to_list(rows)}
 
@@ -344,6 +371,7 @@ async def list_records(
 ):
     if not _is_valid_table(table):
         raise HTTPException(status_code=400, detail="Invalid table name")
+    await vault.guard(table, user)
 
     params: list = []
     idx = 1
@@ -378,7 +406,7 @@ async def list_records(
 
     return {
         "success": True,
-        "data": _rows_to_list(rows),
+        "data": _rows_to_list(rows, table),
         "pagination": {
             "page": page,
             "limit": limit,
@@ -393,12 +421,13 @@ async def list_records(
 async def get_record(table: str, record_id: int, user: dict = Depends(get_current_user)):
     if not _is_valid_table(table):
         raise HTTPException(status_code=400, detail="Invalid table name")
+    await vault.guard(table, user)
 
     row = await query_one(f"SELECT * FROM {table} WHERE id = $1", record_id)
     if row is None:
         raise HTTPException(status_code=404, detail="Record not found")
 
-    return {"success": True, "data": _row_to_dict(row)}
+    return {"success": True, "data": vault.public_row(table, _row_to_dict(row))}
 
 
 # ─── CREATE record ─────────────────────────────────────────────────
@@ -406,6 +435,7 @@ async def get_record(table: str, record_id: int, user: dict = Depends(get_curren
 async def create_record(table: str, request: Request, user: dict = Depends(get_current_user)):
     if not _is_valid_table(table):
         raise HTTPException(status_code=400, detail="Invalid table name")
+    await vault.guard(table, user)
 
     data = await request.json()
     config = TABLE_CONFIG[table]
@@ -415,6 +445,8 @@ async def create_record(table: str, request: Request, user: dict = Depends(get_c
         if not data.get(field):
             raise HTTPException(status_code=400, detail=f"Missing required field: {field}")
 
+    _check_url(table, data)
+    secret_cols = vault.SECRET_COLUMNS.get(table, ())
     await ensure_column_types()
 
     # Build INSERT
@@ -428,9 +460,11 @@ async def create_record(table: str, request: Request, user: dict = Depends(get_c
             try:
                 coerced = coerce_value(table, col, data[col])
             except (ValueError, TypeError, InvalidOperation):
-                raise HTTPException(status_code=400, detail=f"Invalid value for {col}: {data[col]}")
+                raise HTTPException(status_code=400, detail=f"Invalid value for {col}")
             if coerced is None:
                 continue
+            if col in secret_cols:
+                coerced = vault.encrypt(coerced)
             columns.append(col)
             values.append(coerced)
             placeholders.append(f"${idx}")
@@ -440,10 +474,9 @@ async def create_record(table: str, request: Request, user: dict = Depends(get_c
     try:
         row = await query_one(sql, *values)
     except Exception as e:
-        logger.error("INSERT into %s failed: %s | SQL: %s | Values: %s", table, e, sql, values)
-        raise HTTPException(status_code=400, detail=f"Database error: {e}")
+        raise _db_error(table, "INSERT into", e)
 
-    result = _row_to_dict(row)
+    result = vault.public_row(table, _row_to_dict(row))
 
     # Log activity
     await log_activity(request, user, table, result.get("id"), result)
@@ -456,6 +489,7 @@ async def create_record(table: str, request: Request, user: dict = Depends(get_c
 async def update_record(table: str, record_id: int, request: Request, user: dict = Depends(get_current_user)):
     if not _is_valid_table(table):
         raise HTTPException(status_code=400, detail="Invalid table name")
+    await vault.guard(table, user)
 
     data = await request.json()
     config = TABLE_CONFIG[table]
@@ -463,6 +497,8 @@ async def update_record(table: str, record_id: int, request: Request, user: dict
     if set(data) - {"category"} and await _is_statement_line(table, record_id):
         raise HTTPException(status_code=403, detail="Statement entries can't be changed, only their category")
 
+    _check_url(table, data)
+    secret_cols = vault.SECRET_COLUMNS.get(table, ())
     await ensure_column_types()
 
     set_clauses = []
@@ -474,7 +510,11 @@ async def update_record(table: str, record_id: int, request: Request, user: dict
             try:
                 coerced = coerce_value(table, col, data[col])
             except (ValueError, TypeError, InvalidOperation):
-                raise HTTPException(status_code=400, detail=f"Invalid value for {col}: {data[col]}")
+                raise HTTPException(status_code=400, detail=f"Invalid value for {col}")
+            if col in secret_cols:
+                if coerced is None:
+                    continue  # blank means "keep the saved one"
+                coerced = vault.encrypt(coerced)
             set_clauses.append(f"{col} = ${idx}")
             values.append(coerced)
             idx += 1
@@ -486,13 +526,12 @@ async def update_record(table: str, record_id: int, request: Request, user: dict
     try:
         row = await query_one(sql, *values)
     except Exception as e:
-        logger.error("UPDATE %s failed: %s | SQL: %s | Values: %s", table, e, sql, values)
-        raise HTTPException(status_code=400, detail=f"Database error: {e}")
+        raise _db_error(table, "UPDATE", e)
 
     if row is None:
         raise HTTPException(status_code=404, detail="Record not found")
 
-    result = _row_to_dict(row)
+    result = vault.public_row(table, _row_to_dict(row))
     await log_activity(request, user, table, record_id, result)
 
     return {"success": True, "data": result}
@@ -503,6 +542,7 @@ async def update_record(table: str, record_id: int, request: Request, user: dict
 async def delete_record(table: str, record_id: int, request: Request, user: dict = Depends(get_current_user)):
     if not _is_valid_table(table):
         raise HTTPException(status_code=400, detail="Invalid table name")
+    await vault.guard(table, user)
 
     if await _is_statement_line(table, record_id):
         raise HTTPException(status_code=403, detail="Statement entries can't be deleted")

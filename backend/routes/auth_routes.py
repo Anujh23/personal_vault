@@ -13,6 +13,7 @@ from auth import (
 )
 from database import query_one, query, execute
 from dependencies import get_current_user, require_admin
+import vault
 
 router = APIRouter(prefix="/auth", tags=["auth"])
 
@@ -68,6 +69,7 @@ async def login(body: LoginRequest):
             "email": row["email"],
             "fullName": row["full_name"],
             "role": row["role"],
+            "canSeePasswords": await vault.can_see(row["id"]),
         },
     }
 
@@ -105,6 +107,7 @@ async def totp_verify(body: TwoFAVerifyRequest):
         "user": {
             "id": row["id"], "username": row["username"], "email": row["email"],
             "fullName": row["full_name"], "role": row["role"],
+            "canSeePasswords": await vault.can_see(row["id"]),
         },
     }
 
@@ -212,6 +215,7 @@ async def me(user: dict = Depends(get_current_user)):
             "username": row["username"],
             "email": row["email"],
             "role": row["role"],
+            "canSeePasswords": await vault.can_see(row["id"]),
         }
     }
 

@@ -12,6 +12,10 @@ services:
         generateValue: true
       - key: FRONTEND_URL
         sync: false
+      - key: VAULT_KEY  # same value as local .env; without it passwords can't be saved or shown
+        sync: false
+      - key: VAULT_USERS  # usernames allowed to see Passwords, comma-separated; empty = nobody
+        sync: false
       - key: PORT
         value: 3000
     healthCheckPath: /health

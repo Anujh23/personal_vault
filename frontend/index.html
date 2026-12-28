@@ -37,7 +37,7 @@
     <link rel="preconnect" href="https://fonts.googleapis.com">
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
     <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&display=swap" rel="stylesheet">
-    <link rel="stylesheet" href="/src/style.css?v=29">
+    <link rel="stylesheet" href="/src/style.css?v=31">
     <script src="https://unpkg.com/lucide@1.66.0/dist/umd/lucide.min.js"></script>
 </head>
 
@@ -173,6 +173,10 @@
                         </a>
                         <a href="#/personal_info" class="nav-link" data-section="personal_info">
                             <i data-lucide="id-card" class="nav-icon"></i><span class="nav-label">Profile</span>
+                        </a>
+                        <a href="#/logins" class="nav-link" data-section="logins" hidden>
+                            <i data-lucide="key-round" class="nav-icon"></i><span class="nav-label">Passwords</span>
+                            <span class="nav-count" id="logins_count"></span>
                         </a>
                     </div>
                 </nav>
@@ -389,7 +393,7 @@
         <div id="toastContainer" class="toast-container"></div>
         <input type="file" id="importFileInput" accept=".json,.csv" hidden>
 
-        <script src="/src/app.js?v=37" type="module"></script>
+        <script src="/src/app.js?v=42" type="module"></script>
         <script>
             window.refreshIcons = () => window.lucide?.createIcons();
             window.refreshIcons();
